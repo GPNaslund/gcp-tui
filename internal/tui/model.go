@@ -109,6 +109,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.w, m.h = msg.Width, msg.Height
 		w, h := m.panelViewportSize()
 		m.panel.vp.Width, m.panel.vp.Height = w, h
+		// Re-flow the retained content to the new width. Without this a resize
+		// only moves the window the viewport clips through, so text that ran off
+		// the right edge stays lost.
+		m.panel.rewrap(w)
+		if m.panelTunnelEnv != "" {
+			m.panel.vp.GotoBottom() // a tunnel panel follows the tail
+		}
 		return m, nil
 	case panelDataMsg:
 		m.panel.loading = false
@@ -117,7 +124,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.panel.title = msg.title
 		}
 		if msg.err == nil {
-			m.panel.vp.SetContent(msg.content)
+			w, _ := m.panelViewportSize()
+			m.panel.setContent(msg.content, w)
 			m.panel.vp.GotoTop()
 		}
 		return m, nil
@@ -300,7 +308,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.panel.title = "instance: " + e.Name
 			w, h := m.panelViewportSize()
 			m.panel.vp = viewport.New(w, h)
-			return m, fetchDescribeCmd(*e)
+			return m, fetchDescribeCmd(*e, w)
 		}
 	case "B":
 		if e := m.selectedEnv(); e != nil {
@@ -430,7 +438,7 @@ func (m *Model) openTunnelPanel(env string) {
 	m.panelTunnelEnv = env
 	w, h := m.panelViewportSize()
 	m.panel.vp = viewport.New(w, h)
-	m.panel.vp.SetContent(strings.Join(t.lines, "\n"))
+	m.panel.setContent(strings.Join(t.lines, "\n"), w)
 	m.panel.vp.GotoBottom()
 }
 
@@ -448,7 +456,8 @@ func (m Model) handleTunnelLog(msg tunnelLogMsg) (tea.Model, tea.Cmd) {
 			t.lines = t.lines[len(t.lines)-maxTunnelLines:]
 		}
 		if m.panel.open && m.panelTunnelEnv == msg.env {
-			m.panel.vp.SetContent(strings.Join(t.lines, "\n"))
+			w, _ := m.panelViewportSize()
+			m.panel.setContent(strings.Join(t.lines, "\n"), w)
 			m.panel.vp.GotoBottom()
 		}
 	}
@@ -664,7 +673,7 @@ func (m Model) renderEnvList(width int) string {
 func (m Model) renderInspector(width int) string {
 	e := m.selectedEnv()
 	if e == nil {
-		return lipgloss.NewStyle().Foreground(muted).Render("No environments.\nPress i to discover, or run `gcp-tui init`.")
+		return wrapBlock(lipgloss.NewStyle().Foreground(muted).Render("No environments.\nPress i to discover, or run `gcp-tui init`."), width)
 	}
 	risk := riskColor(*e)
 
@@ -677,12 +686,12 @@ func (m Model) renderInspector(width int) string {
 		livePill = lipgloss.NewStyle().Foreground(risk).Bold(true).Render("◍ LIVE")
 	}
 	slotLine := fitRow("  "+label("slot")+"  "+slotVal, livePill, width)
-	instLine := "  " + label("inst") + "  " + lipgloss.NewStyle().Foreground(muted).Render(truncate(e.Instance, width-10))
+	instLine := kvLine(width, "inst", e.Instance)
 	auth := "password"
 	if e.IAMAuth {
 		auth = "IAM"
 	}
-	authLine := "  " + label("auth") + "  " + lipgloss.NewStyle().Foreground(ink).Render(fmt.Sprintf("%s · %d profile(s)", auth, len(e.Profiles)))
+	authLine := kvLine(width, "auth", fmt.Sprintf("%s · %d profile(s)", auth, len(e.Profiles)))
 
 	lines := []string{head, rule, "", slotLine, instLine, authLine, "", "  " + label("profiles")}
 	if len(e.Profiles) == 0 {
@@ -702,7 +711,7 @@ func (m Model) renderInspector(width int) string {
 		warn := lipgloss.NewStyle().Foreground(hot).Bold(true).Render("⚠ OPEN PRODUCTION TUNNEL")
 		prompt := lipgloss.NewStyle().Foreground(hot).Render(fmt.Sprintf("type %q to confirm: ", e.Name)) +
 			lipgloss.NewStyle().Foreground(ink).Render(m.confirmInput+"▌")
-		lines = append(lines, "", warn, prompt)
+		lines = append(lines, "", warn, wrapBlock(prompt, width))
 	}
 	return strings.Join(lines, "\n")
 }

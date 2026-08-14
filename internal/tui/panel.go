@@ -17,12 +17,37 @@ import (
 // The open/loading/error/scroll mechanics are surface-agnostic — only the cmd
 // that produces a panelDataMsg (e.g. fetchLogsCmd) and its content renderer are
 // specific to a given data source.
+// The viewport clips horizontally and has no horizontal scroll, so anything
+// wider than the pane is simply lost. raw keeps the unwrapped content so a
+// resize can re-flow it (rewrap) instead of re-running the fetch that produced
+// it; width is the wrap width raw was last laid out at.
 type panel struct {
 	open    bool
 	loading bool
 	title   string
 	err     error
 	vp      viewport.Model
+	raw     string
+	width   int
+}
+
+// setContent stores the unwrapped content and lays it into the viewport wrapped
+// to width. Every write to the viewport goes through here so raw never drifts
+// out of sync with what is displayed.
+func (p *panel) setContent(raw string, width int) {
+	p.raw, p.width = raw, width
+	p.vp.SetContent(wrapBlock(raw, width))
+}
+
+// rewrap re-flows the retained content to a new width, preserving the scroll
+// position's intent by keeping the viewport where it is. Callers that follow a
+// tail (the tunnel stream) re-issue GotoBottom themselves.
+func (p *panel) rewrap(width int) {
+	if p.raw == "" || width == p.width {
+		return
+	}
+	p.width = width
+	p.vp.SetContent(wrapBlock(p.raw, width))
 }
 
 // panelDataMsg is the result of an async fetch: rendered content for the
@@ -92,13 +117,13 @@ func fetchUsersCmd(e config.Env) tea.Cmd {
 
 // fetchDescribeCmd fetches instance detail for an env off the Update loop,
 // returning a panelDataMsg the model applies to the panel.
-func fetchDescribeCmd(e config.Env) tea.Cmd {
+func fetchDescribeCmd(e config.Env, width int) tea.Cmd {
 	return func() tea.Msg {
 		detail, err := gcloud.DescribeInstance(e.Project, e.InstanceName())
 		if err != nil {
 			return panelDataMsg{title: "instance: " + e.Name, err: err}
 		}
-		return panelDataMsg{title: "instance: " + e.Name, content: renderInstanceDetail(detail)}
+		return panelDataMsg{title: "instance: " + e.Name, content: renderInstanceDetail(detail, width)}
 	}
 }
 
@@ -145,10 +170,8 @@ func renderUsers(users []gcloud.SQLUser) string {
 }
 
 // renderInstanceDetail formats a labeled key/value block for an InstanceDetail.
-func renderInstanceDetail(d gcloud.InstanceDetail) string {
-	kv := func(k, v string) string {
-		return "  " + label(k) + "  " + lipgloss.NewStyle().Foreground(ink).Render(v)
-	}
+func renderInstanceDetail(d gcloud.InstanceDetail, width int) string {
+	kv := func(k, v string) string { return kvLine(width, k, v) }
 	backupStr := "disabled"
 	if d.BackupEnabled {
 		backupStr = "enabled"
@@ -226,7 +249,7 @@ func (p panel) renderPanel(width int) string {
 	case p.loading:
 		body = lipgloss.NewStyle().Foreground(muted).Render("loading…")
 	case p.err != nil:
-		body = lipgloss.NewStyle().Foreground(hot).Render(p.err.Error())
+		body = wrapBlock(lipgloss.NewStyle().Foreground(hot).Render(p.err.Error()), width)
 	default:
 		body = p.vp.View()
 	}
