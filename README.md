@@ -11,7 +11,7 @@ A safe, transparent launcher for the [Cloud SQL Auth Proxy](https://cloud.google
 &nbsp;![MCP server](https://img.shields.io/badge/MCP-server-957FB8?style=flat-square)
 &nbsp;[![License: MIT](https://img.shields.io/badge/license-MIT-DCD7BA?style=flat-square)](LICENSE)
 
-[Install](#install) · [The cockpit](#the-cockpit) · [Agent-friendly](#agent-friendly) · [MCP server](#mcp-server) · [Safety model](#safety-model)
+[Install](#install) · [The cockpit](#the-cockpit) · [Agent-friendly](#agent-friendly) · [MCP server](#mcp-server) · [Safety model](#safety-model) · [AGENTS.md](AGENTS.md)
 
 ![gcp-tui — the cockpit and CLI in action](docs/demo.gif)
 
@@ -118,6 +118,10 @@ gcp-tui identity show prod            # which identity this env runs as, and why
 gcp-tui --identity admin backups create staging --yes
 gcp-tui --identity= sql databases staging   # deliberately run as yourself
 ```
+
+> **Setting this up with an AI?** Point it at **[AGENTS.md](AGENTS.md)** — a step-by-step
+> runbook for installing, authenticating, declaring environments, and creating the read-only
+> identity, plus the rules an agent should follow when driving the tool over MCP.
 
 `identity setup` is a guided flow: pick a project, name the account, choose the roles
 (`cloudsql.viewer` + `logging.viewer` + `secretmanager.viewer` by default, or the broader

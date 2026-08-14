@@ -33,6 +33,10 @@ func Execute() error {
 	root.PersistentFlags().BoolVar(&flagYes, "yes", false, "assume yes for non-prod write confirmations")
 	root.PersistentFlags().StringVar(&flagIdentity, "identity", identity.Unset,
 		"service-account identity to impersonate (name from config); pass --identity= to use your own credentials")
+	// The "unset" sentinel is an internal marker, not a value anyone can type;
+	// showing it as the default in --help would be noise at best and misleading
+	// at worst. Blanking DefValue suppresses the "(default ...)" annotation.
+	root.PersistentFlags().Lookup("identity").DefValue = ""
 	root.AddCommand(initCmd(), doctorCmd(), upCmd(), downCmd(), listCmd(), profileCmd(), connCmd(), secretsCmd(), statusCmd(), logsCmd(), sqlCmd(), backupsCmd(), mcpCmd(), identityCmd())
 	err := root.Execute()
 	if errors.Is(err, run.ErrDryRun) {
