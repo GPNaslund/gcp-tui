@@ -44,6 +44,9 @@ func logsCmd() *cobra.Command {
 			if !ok {
 				return fmt.Errorf("environment %q not found", args[0])
 			}
+			if err := applyIdentity(cfg, env); err != nil {
+				return err
+			}
 			entries, err := gcloud.ReadLogs(gcloud.LogQuery{
 				Project:    env.Project,
 				DatabaseID: databaseID(env),

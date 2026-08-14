@@ -48,6 +48,9 @@ func runSet(envName, name string) error {
 	if !ok {
 		return fmt.Errorf("no environment %q; run `gcp-tui list`", envName)
 	}
+	if err := applyIdentity(cfg, env); err != nil {
+		return err
+	}
 
 	if _, err := doctor.Ensure(true); err != nil {
 		return err
@@ -118,6 +121,13 @@ func runDiff(envAName, envBName string) error {
 	envA, ok := cfg.Find(envAName)
 	if !ok {
 		return fmt.Errorf("no environment %q; run `gcp-tui list`", envAName)
+	}
+	// diff spans two environments, which may bind different identities. Rather
+	// than silently reading one project through the other's credential, resolve
+	// from the flag and the config default only — env-level bindings do not
+	// apply to a call that is not scoped to a single env.
+	if err := applyIdentity(cfg, nil); err != nil {
+		return err
 	}
 	envB, ok := cfg.Find(envBName)
 	if !ok {
@@ -226,6 +236,9 @@ func runPull(envName, out string, force bool) error {
 	env, ok := cfg.Find(envName)
 	if !ok {
 		return fmt.Errorf("no environment %q; run `gcp-tui list`", envName)
+	}
+	if err := applyIdentity(cfg, env); err != nil {
+		return err
 	}
 
 	if _, err := doctor.Ensure(true); err != nil {

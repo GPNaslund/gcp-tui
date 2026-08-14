@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/gpnaslund/gcp-tui/internal/config"
+	"github.com/gpnaslund/gcp-tui/internal/identity"
 )
 
 // stubGate swaps the gate's injectable seams for the duration of one test and
@@ -65,5 +67,70 @@ func TestAuthorizeWriteProdIgnoresYes(t *testing.T) {
 	stubGate(t, false /*tty*/, true /*yes*/, true /*confirmMatch*/)
 	if err := authorizeWrite(config.Env{Name: "prod", Confirm: true}); err == nil {
 		t.Fatal("--yes authorized a prod write off a TTY; the prod invariant is broken")
+	}
+}
+
+// stubIdentity arms a read-only identity for the duration of one test.
+func stubReadOnlyIdentity(t *testing.T) {
+	t.Helper()
+	orig := activeIdentity
+	t.Cleanup(func() { activeIdentity = orig })
+	activeIdentity = identity.Resolution{
+		Identity: &config.Identity{
+			Name:           "readonly",
+			ServiceAccount: "cli-readonly@p.iam.gserviceaccount.com",
+			ReadOnly:       true,
+		},
+		Source: identity.SourceDefault,
+	}
+}
+
+// A read-only identity refuses every write, on any environment, with any
+// combination of terminal and --yes. This is the second wall: GCP would refuse
+// the call regardless, and refusing here names the reason instead of returning
+// an opaque 403.
+func TestAuthorizeWriteReadOnlyIdentityRefusesEverything(t *testing.T) {
+	prod := config.Env{Name: "prod", Confirm: true}
+	staging := config.Env{Name: "staging"}
+
+	for _, env := range []config.Env{prod, staging} {
+		for _, tty := range []bool{true, false} {
+			for _, yes := range []bool{true, false} {
+				stubGate(t, tty, yes, true /*confirm would match*/)
+				stubReadOnlyIdentity(t)
+				err := authorizeWrite(env)
+				if err == nil {
+					t.Fatalf("read-only identity allowed a write to %q (tty=%v yes=%v)", env.Name, tty, yes)
+				}
+				if !strings.Contains(err.Error(), "read-only") {
+					t.Errorf("refusal should name the read-only identity, got: %v", err)
+				}
+			}
+		}
+	}
+}
+
+// Opening a tunnel changes nothing in GCP, so a read-only identity must not
+// block it — that workflow (point an agent at prod data safely) is the entire
+// reason to run a read-only identity in the first place.
+func TestAuthorizeTunnelIgnoresReadOnlyIdentity(t *testing.T) {
+	stubGate(t, true /*tty*/, false, true /*confirm matches*/)
+	stubReadOnlyIdentity(t)
+
+	if err := authorizeTunnel(config.Env{Name: "staging"}); err != nil {
+		t.Fatalf("a read-only identity blocked a non-prod tunnel: %v", err)
+	}
+	if err := authorizeTunnel(config.Env{Name: "prod", Confirm: true}); err != nil {
+		t.Fatalf("a read-only identity blocked a confirmed prod tunnel: %v", err)
+	}
+}
+
+// The prod gate must still apply to a tunnel: read-only or not, prod off a
+// terminal never opens.
+func TestAuthorizeTunnelStillGatesProd(t *testing.T) {
+	stubGate(t, false /*tty*/, true /*yes*/, true)
+	stubReadOnlyIdentity(t)
+	if err := authorizeTunnel(config.Env{Name: "prod", Confirm: true}); err == nil {
+		t.Fatal("a prod tunnel opened off a TTY; the prod invariant is broken")
 	}
 }

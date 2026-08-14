@@ -25,7 +25,16 @@ const (
 // flag or the MCP authorize argument). assumeYes is deliberately never consulted
 // for a confirm=true environment — that is what stops any non-interactive caller
 // from mutating prod.
-func Decide(confirm, interactive, assumeYes bool) Decision {
+//
+// readOnlyIdentity reports whether the active impersonated service account is
+// declared read-only. It is checked first and admits no escape hatch: asking to
+// run as a read-only identity and then writing is a contradiction, and GCP would
+// refuse the call anyway. Refusing here turns an opaque PERMISSION_DENIED from
+// the API into a message that names the cause.
+func Decide(confirm, interactive, assumeYes, readOnlyIdentity bool) Decision {
+	if readOnlyIdentity {
+		return Refuse
+	}
 	if confirm {
 		if interactive {
 			return TypedConfirm

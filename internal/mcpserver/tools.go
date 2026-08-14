@@ -9,6 +9,7 @@ import (
 	"github.com/gpnaslund/gcp-tui/internal/config"
 	"github.com/gpnaslund/gcp-tui/internal/doctor"
 	"github.com/gpnaslund/gcp-tui/internal/gcloud"
+	"github.com/gpnaslund/gcp-tui/internal/identity"
 	"github.com/gpnaslund/gcp-tui/internal/secret"
 	"github.com/gpnaslund/gcp-tui/internal/secretmanager"
 )
@@ -66,11 +67,18 @@ type envInfo struct {
 	Confirm  bool     `json:"confirm"`
 	IAMAuth  bool     `json:"iam_auth"`
 	Profiles []string `json:"profiles"`
+
+	// Identity is the service-account identity calls against this environment
+	// run as, reported so an agent can state which credential is doing the work
+	// rather than assuming it holds the operator's own access.
+	Identity       string `json:"identity,omitempty"`
+	ServiceAccount string `json:"service_account,omitempty"`
+	ReadOnly       bool   `json:"read_only"`
 }
 
-func envInfos(envs []config.Env) []envInfo {
-	out := make([]envInfo, len(envs))
-	for i, e := range envs {
+func envInfos(cfg *config.Config) []envInfo {
+	out := make([]envInfo, len(cfg.Envs))
+	for i, e := range cfg.Envs {
 		profiles := make([]string, len(e.Profiles))
 		for j, p := range e.Profiles {
 			profiles[j] = p.Name
@@ -84,6 +92,14 @@ func envInfos(envs []config.Env) []envInfo {
 			Confirm:  e.Confirm,
 			IAMAuth:  e.IAMAuth,
 			Profiles: profiles,
+		}
+		// A misconfigured identity is reported as "none" here rather than
+		// failing the whole listing; the call that actually needs it will error
+		// with the reason.
+		if res, err := identity.Resolve(cfg, &cfg.Envs[i], identity.Unset); err == nil && res.Identity != nil {
+			out[i].Identity = res.Identity.Name
+			out[i].ServiceAccount = res.ServiceAccount()
+			out[i].ReadOnly = res.ReadOnly()
 		}
 	}
 	return out
@@ -117,7 +133,7 @@ func handleStatus(_ context.Context, _ *mcp.CallToolRequest, _ emptyInput) (*mcp
 		Gcloud:       doc.GcloudInstalled,
 		Proxy:        doc.ProxyInstalled,
 		Psql:         doc.PsqlInstalled,
-		Environments: envInfos(cfg.Envs),
+		Environments: envInfos(cfg),
 	}, nil
 }
 
@@ -130,7 +146,7 @@ func handleListEnvironments(_ context.Context, _ *mcp.CallToolRequest, _ emptyIn
 	if err != nil {
 		return nil, environmentsOutput{}, err
 	}
-	return nil, environmentsOutput{Environments: envInfos(cfg.Envs)}, nil
+	return nil, environmentsOutput{Environments: envInfos(cfg)}, nil
 }
 
 type databasesOutput struct {
@@ -142,6 +158,7 @@ func handleSQLDatabases(_ context.Context, _ *mcp.CallToolRequest, in envInput) 
 	if err != nil {
 		return nil, databasesOutput{}, err
 	}
+	defer releaseEnv()
 	dbs, err := gcloud.ListDatabases(env.Project, env.InstanceName())
 	if err != nil {
 		return nil, databasesOutput{}, err
@@ -158,6 +175,7 @@ func handleSQLUsers(_ context.Context, _ *mcp.CallToolRequest, in envInput) (*mc
 	if err != nil {
 		return nil, usersOutput{}, err
 	}
+	defer releaseEnv()
 	users, err := gcloud.ListUsers(env.Project, env.InstanceName())
 	if err != nil {
 		return nil, usersOutput{}, err
@@ -170,6 +188,7 @@ func handleSQLDescribe(_ context.Context, _ *mcp.CallToolRequest, in envInput) (
 	if err != nil {
 		return nil, gcloud.InstanceDetail{}, err
 	}
+	defer releaseEnv()
 	detail, err := gcloud.DescribeInstance(env.Project, env.InstanceName())
 	if err != nil {
 		return nil, gcloud.InstanceDetail{}, err
@@ -194,6 +213,7 @@ func handleLogs(_ context.Context, _ *mcp.CallToolRequest, in logsInput) (*mcp.C
 	if err != nil {
 		return nil, logsOutput{}, err
 	}
+	defer releaseEnv()
 	entries, err := gcloud.ReadLogs(gcloud.LogQuery{
 		Project:    env.Project,
 		DatabaseID: env.DatabaseID(),
@@ -217,6 +237,7 @@ func handleBackupsList(_ context.Context, _ *mcp.CallToolRequest, in envInput) (
 	if err != nil {
 		return nil, backupsListOutput{}, err
 	}
+	defer releaseEnv()
 	backups, err := gcloud.ListBackups(env.Project, env.InstanceName())
 	if err != nil {
 		return nil, backupsListOutput{}, err
@@ -233,6 +254,7 @@ func handleSecretsList(_ context.Context, _ *mcp.CallToolRequest, in envInput) (
 	if err != nil {
 		return nil, secretsOutput{}, err
 	}
+	defer releaseEnv()
 	secrets, err := secretmanager.List(env.Project)
 	if err != nil {
 		return nil, secretsOutput{}, err
@@ -260,6 +282,7 @@ func handleConnectionString(_ context.Context, _ *mcp.CallToolRequest, in connIn
 	if err != nil {
 		return nil, connOutput{}, err
 	}
+	defer releaseEnv()
 	prof, err := resolveProfile(env, in.Profile)
 	if err != nil {
 		return nil, connOutput{}, err
@@ -293,6 +316,7 @@ func handleBackupsCreate(_ context.Context, _ *mcp.CallToolRequest, in backupsCr
 	if err != nil {
 		return nil, backupsCreateOutput{}, err
 	}
+	defer releaseEnv()
 	if err := authorize(*env, in.Authorize); err != nil {
 		return nil, backupsCreateOutput{}, err
 	}
@@ -327,6 +351,7 @@ func handleSecretsSet(_ context.Context, _ *mcp.CallToolRequest, in secretsSetIn
 	if err != nil {
 		return nil, secretsSetOutput{}, err
 	}
+	defer releaseEnv()
 	if err := authorize(*env, in.Authorize); err != nil {
 		return nil, secretsSetOutput{}, err
 	}

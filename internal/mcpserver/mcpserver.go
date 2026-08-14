@@ -10,11 +10,13 @@ package mcpserver
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gpnaslund/gcp-tui/internal/config"
 	"github.com/gpnaslund/gcp-tui/internal/gate"
+	"github.com/gpnaslund/gcp-tui/internal/identity"
 	"github.com/gpnaslund/gcp-tui/internal/run"
 )
 
@@ -31,7 +33,13 @@ Writes (backups_create, secrets_set) are gated: a protected environment can
 never be written through this server, because the gate requires an interactive
 terminal that an MCP server does not have. A non-prod write also requires
 authorize=true on the call. Secret values you pass to secrets_set travel through
-this conversation; do not use it for values that must stay hidden from the agent.`
+this conversation; do not use it for values that must stay hidden from the agent.
+
+Each environment may run as an impersonated service account, reported as
+identity/service_account/read_only by list_environments and status. When an
+environment's identity is read_only, writes to it are refused here and would be
+denied by GCP regardless; authorize=true does not override it. You cannot choose
+or change the identity — it comes from the operator's config.`
 
 // Run builds the MCP server and serves it on stdio until the client disconnects
 // or ctx is cancelled. Stdout is reserved for the JSON-RPC transport: tool
@@ -53,7 +61,26 @@ func newServer() *mcp.Server {
 	return s
 }
 
-// findEnv loads the config and resolves one environment by name.
+// envMu serialises environment-scoped tool calls. Impersonation is armed
+// process-wide (run.Impersonate), and different environments can bind different
+// identities, so two handlers running concurrently could otherwise execute
+// gcloud under each other's credentials. Serialising is the right trade here:
+// these handlers shell out to gcloud, so they are latency-bound anyway, and
+// correctness about *which identity ran a call* is the whole point of the
+// feature.
+var envMu sync.Mutex
+
+// activeIdentity is the identity armed for the call currently holding envMu.
+// Guarded by envMu.
+var activeIdentity identity.Resolution
+
+// findEnv loads the config, resolves one environment by name, and arms the
+// identity that environment runs as. It takes envMu, which the caller MUST
+// release with releaseEnv — every handler defers it immediately.
+//
+// The identity is resolved server-side from the config alone. No tool takes an
+// identity argument: letting an agent name its own credential would hand it the
+// escalation this feature exists to prevent.
 func findEnv(name string) (*config.Env, error) {
 	cfg, err := config.Load()
 	if err != nil {
@@ -63,18 +90,43 @@ func findEnv(name string) (*config.Env, error) {
 	if !ok {
 		return nil, fmt.Errorf("no environment %q; call list_environments to see configured ones", name)
 	}
+
+	envMu.Lock()
+	res, err := identity.Resolve(cfg, env, identity.Unset)
+	if err != nil {
+		envMu.Unlock()
+		return nil, err
+	}
+	activeIdentity = res
+	run.Impersonate = res.ServiceAccount()
 	return env, nil
+}
+
+// releaseEnv disarms the identity and releases envMu. Disarming matters: a
+// leaked run.Impersonate would silently apply to whatever ran next.
+func releaseEnv() {
+	run.Impersonate = ""
+	activeIdentity = identity.Resolution{}
+	envMu.Unlock()
 }
 
 // authorize applies the write gate in the non-interactive MCP context. An MCP
 // server has no terminal, so interactive is always false: a protected (prod)
 // environment is therefore always refused, and a non-prod write proceeds only
 // when the caller passed authorize=true.
+//
+// A read-only active identity refuses on top of that, and admits no override:
+// authorize=true is the agent asserting intent, not permission. Must be called
+// while holding envMu (i.e. between findEnv and releaseEnv).
 func authorize(env config.Env, agentAuthorized bool) error {
-	switch gate.Decide(env.Confirm, false /*interactive*/, agentAuthorized) {
+	switch gate.Decide(env.Confirm, false /*interactive*/, agentAuthorized, activeIdentity.ReadOnly()) {
 	case gate.Allow:
 		return nil
 	default: // Refuse — TypedConfirm is unreachable without a terminal
+		if activeIdentity.ReadOnly() {
+			return fmt.Errorf("environment %q runs as read-only identity %q (%s); writes through it are refused, and GCP would deny them regardless — authorize=true does not apply",
+				env.Name, activeIdentity.Identity.Name, activeIdentity.Identity.ServiceAccount)
+		}
 		if env.Confirm {
 			return fmt.Errorf("environment %q is protected (confirm=true); writes to it are refused over MCP — a prod write requires a human typing the environment name at a real terminal", env.Name)
 		}

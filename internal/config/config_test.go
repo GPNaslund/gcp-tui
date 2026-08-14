@@ -2,6 +2,8 @@ package config
 
 import (
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -154,5 +156,71 @@ func TestLoadMissingFileReturnsEmpty(t *testing.T) {
 	}
 	if len(cfg.Envs) != 0 {
 		t.Fatalf("want empty config, got %+v", cfg)
+	}
+}
+
+func TestIdentitiesRoundTrip(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	in := &Config{
+		DefaultIdentity: "readonly",
+		Identities: []Identity{
+			{Name: "readonly", ServiceAccount: "cli-readonly@p.iam.gserviceaccount.com", ReadOnly: true, Description: "viewer only"},
+			{Name: "admin", ServiceAccount: "cli-admin@p.iam.gserviceaccount.com"},
+		},
+		Envs: []Env{
+			{Name: "staging", Project: "p", Instance: "p:r:i", Address: "127.0.0.2", Port: 15433},
+			{Name: "prod", Project: "q", Instance: "q:r:j", Address: "127.0.0.3", Port: 15434, Confirm: true, Identity: "admin"},
+		},
+	}
+	if err := in.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DefaultIdentity != "readonly" {
+		t.Errorf("default_identity = %q, want readonly", got.DefaultIdentity)
+	}
+	ro, ok := got.FindIdentity("readonly")
+	if !ok {
+		t.Fatal("readonly identity not found after round-trip")
+	}
+	if !ro.ReadOnly || ro.ServiceAccount != "cli-readonly@p.iam.gserviceaccount.com" {
+		t.Errorf("round-trip mismatch: %+v", ro)
+	}
+	if _, ok := got.FindIdentity("nope"); ok {
+		t.Error("FindIdentity returned an identity that was never declared")
+	}
+	prod, ok := got.Find("prod")
+	if !ok {
+		t.Fatal("prod env not found")
+	}
+	if prod.Identity != "admin" {
+		t.Errorf("env identity binding = %q, want admin", prod.Identity)
+	}
+}
+
+// A config written before impersonation existed must keep loading unchanged:
+// no identities means "run as yourself", which is the pre-existing behaviour.
+func TestConfigWithoutIdentitiesStillLoads(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	if err := os.MkdirAll(filepath.Join(dir, "gcp-tui"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := "[[env]]\nname = \"staging\"\nproject = \"p\"\ninstance = \"p:r:i\"\naddress = \"127.0.0.2\"\nport = 15433\n"
+	if err := os.WriteFile(filepath.Join(dir, "gcp-tui", "config.toml"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("a pre-impersonation config must still load: %v", err)
+	}
+	if len(got.Envs) != 1 || got.DefaultIdentity != "" || len(got.Identities) != 0 {
+		t.Fatalf("unexpected parse of a legacy config: %+v", got)
 	}
 }

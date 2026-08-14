@@ -45,6 +45,7 @@ gcp-tui down staging          # kill a stale listener on the environment's slot
 gcp-tui logs staging          # tail Cloud Logging for the environment's instance
 gcp-tui sql databases staging # list databases / users / describe the instance
 gcp-tui backups list staging  # list (and, gated, create) on-demand backups
+gcp-tui identity setup        # create a read-only service account to run as
 gcp-tui mcp                   # run the MCP server (stdio) for an agent to drive
 ```
 
@@ -57,6 +58,7 @@ It's built to keep you working without leaving the screen:
 - **Background tunnels.** `⏎` on an environment starts a *tracked background proxy* and auto-opens a **streaming log panel** seeded with the environment's connection string(s). The cockpit stays interactive, so several tunnels can be live at once. `x` stops the selected (or panelled) tunnel. Tunnels are **session-scoped**: every one this cockpit started is killed on quit, so a normal exit never leaks a proxy.
 - **In-cockpit read panels** (async, non-blocking) on the selected environment: `L` logs · `D` databases · `U` users · `I` instance describe · `B` backups.
 - **Prod gate.** Starting a tunnel for a `confirm = true` environment requires typing the environment name first — the cockpit equivalent of the CLI write gate. No tunnel runs for a protected env until the typed name matches.
+- **Identity pill + `a` ("act as").** The header always shows which service account the cockpit is running as — teal when read-only, amber `▲ YOU — FULL ACCESS` when it's your own account. `a` opens a picker to switch for the session.
 - **Quick actions:** `c` copy a profile's connection string · `p` add a profile · `i` discover instances · `s` pull secrets · `d` re-run doctor. `tab`/`→` focuses the profile list (`⏎`/`c` copies there); `q` or `ctrl+c` quits.
 
 The footer always shows the keys available in the current context.
@@ -89,6 +91,7 @@ It is **headless by construction, and that is the safety mechanism**: an MCP ser
 - **Reads** (always allowed): `status`, `list_environments`, `sql_databases`, `sql_users`, `sql_describe`, `logs`, `backups_list`, `secrets_list`, `connection_string`.
 - **Gated writes**: `backups_create`, `secrets_set`. A protected environment is refused outright; a non-prod write additionally requires `authorize: true` on the call (the MCP equivalent of `--yes`).
 - **No secret exfiltration by default**: `secrets_list` returns names only (no values), and `connection_string` omits the stored password unless you pass `include_password: true`.
+- **Impersonated, not chosen**: each environment's identity is resolved from your config. `status` and `list_environments` report it (`identity`, `service_account`, `read_only`) so the agent knows what it's running as, but no tool takes an identity argument — it can't escalate by asking.
 
 Point an MCP client at it (for example, in a Claude Code / Claude Desktop config):
 
@@ -100,11 +103,68 @@ Point an MCP client at it (for example, in a Claude Code / Claude Desktop config
 }
 ```
 
+## Service-account impersonation
+
+Everything above is *this tool's* own gate. It only binds code paths gcp-tui
+wrote — which is fine for a human, and not enough to hand an agent. **Impersonation
+is the second wall, and the only one GCP itself enforces:** gcp-tui runs its `gcloud`
+calls (and the proxy) as a low-privilege service account instead of your own account,
+so a viewer-only identity *cannot* mutate anything, no matter what gets past the gate.
+
+```sh
+gcp-tui identity setup                # create the SA, grant it viewer roles, let you impersonate it
+gcp-tui identity list --check         # what's configured, and whether it actually works
+gcp-tui identity show prod            # which identity this env runs as, and why
+gcp-tui --identity admin backups create staging --yes
+gcp-tui --identity= sql databases staging   # deliberately run as yourself
+```
+
+`identity setup` is a guided flow: pick a project, name the account, choose the roles
+(`cloudsql.viewer` + `logging.viewer` + `secretmanager.viewer` by default, or the broader
+`roles/viewer`), then it **prints every gcloud command before running it** and asks you to
+type the project ID. It creates the service account, grants it the roles, grants your own
+account `roles/iam.serviceAccountTokenCreator` on it, verifies the impersonation works, and
+writes the `[[identity]]` block into your config.
+
+**Which identity applies** — first rule that matches wins:
+
+1. `--identity <name>` on the command line, or `a` ("act as") in the cockpit
+2. the environment's own `identity = "..."` binding
+3. the config-wide `default_identity`
+4. none — your own gcloud credentials
+
+A name that isn't declared is an error, never a silent fall-through to the next rule: a
+typo'd `--identity` must not quietly hand you your own admin access back.
+
+**It is always visible.** The cockpit header carries the active identity as a pill —
+teal when it's read-only, **amber `▲ YOU — FULL ACCESS`** when it isn't, because
+unimpersonated is the state worth noticing. On the CLI every command prints one
+`acting as …` line to stderr, and the impersonation flag appears in the echoed `gcloud`
+command itself.
+
+**A `readonly = true` identity also hardens the local gate.** While one is active,
+`backups create` and `secrets set` are refused before the call is made — `--yes` and
+the MCP `authorize=true` do not apply — so an agent gets a message naming the cause
+instead of an opaque `PERMISSION_DENIED`. Opening a *tunnel* is deliberately still
+allowed: it mutates nothing, and reading prod data safely is the entire point.
+
+Over MCP the identity is resolved server-side from your config. **No tool accepts an
+identity argument** — an agent can see what it's running as via `status` and
+`list_environments`, but can never choose it.
+
 ## Config
 
 Declared in `~/.config/gcp-tui/config.toml` (XDG-aware):
 
 ```toml
+default_identity = "readonly"   # applies to any env that doesn't bind its own
+
+[[identity]]
+name            = "readonly"
+service_account = "gcp-tui-readonly@my-staging-project.iam.gserviceaccount.com"
+readonly        = true          # gcp-tui refuses writes while this is active
+description     = "viewer only — safe to hand to an agent"
+
 [[env]]
 name     = "staging"
 project  = "my-staging-project"
@@ -165,6 +225,7 @@ gcp-tui secrets diff staging prod     # compare which secret names exist in each
 - **Distinct loopback IP + port per environment.** The strongest layer — the address itself tells you the environment. On macOS, non-`127.0.0.1` loopback IPs need `sudo ifconfig lo0 alias 127.0.0.2 up` (Linux routes all of `127.0.0.0/8` by default).
 - **Typed confirmation** for any environment with `confirm = true`, before a tunnel starts or a write runs.
 - **Non-interactive write gate** — reads are unrestricted; non-prod writes need `--yes` off a TTY; prod writes are impossible without an interactive terminal, so automation can't reach production state.
+- **Service-account impersonation** — the one layer GCP enforces rather than gcp-tui. Calls run as a low-privilege service account, so a viewer-only identity can't mutate anything even if every check above were bypassed. Always shown, never chosen by the agent.
 - **Pre-flight slot check** — refuses to start if the reserved address:port already has a listener (stale proxy or a squatter).
 - **Single source of truth** — declared config, never filesystem guessing.
 

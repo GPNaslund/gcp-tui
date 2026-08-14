@@ -86,10 +86,18 @@ func banner(e config.Env) string {
 // Command builds the cloud-sql-proxy invocation for an environment, wired to the
 // current terminal. Callers run it directly (Start) or hand it to the TUI via
 // tea.ExecProcess.
+//
+// When an identity is active the proxy is impersonated too, not just the gcloud
+// calls: the proxy authenticates with ADC in its own right, so without this the
+// tunnel would still be opened by the operator's own credentials — and for an
+// iam_auth environment the database session itself would be the wrong identity.
 func Command(e config.Env) *exec.Cmd {
 	args := []string{"--address", e.Address, "--port", strconv.Itoa(e.Port)}
 	if e.IAMAuth {
 		args = append(args, "--auto-iam-authn")
+	}
+	if run.Impersonate != "" {
+		args = append(args, "--impersonate-service-account", run.Impersonate)
 	}
 	args = append(args, e.Instance)
 	cmd := exec.Command("cloud-sql-proxy", args...)

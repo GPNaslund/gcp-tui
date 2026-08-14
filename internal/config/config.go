@@ -23,8 +23,26 @@ type Env struct {
 	Port     int    `toml:"port"`     // reserved port, e.g. 15433
 	IAMAuth  bool   `toml:"iam_auth"` // pass --auto-iam-authn to the proxy
 	Confirm  bool   `toml:"confirm"`  // require typed confirmation before connecting
+	Identity string `toml:"identity"` // name of the Identity to impersonate here
 
 	Profiles []Profile `toml:"profile"`
+}
+
+// Identity is a service account this tool impersonates when it calls gcloud, so
+// the credential doing the work is a low-privilege one rather than the
+// operator's own (usually admin) account.
+//
+// This is the second wall in the safety model, and the only one GCP itself
+// enforces: Confirm and the write gate are our own checks and only bind code
+// paths we wrote, whereas an identity with viewer-only IAM cannot mutate
+// anything no matter what calls it. ReadOnly is the declaration that a given
+// service account is meant to be one of those — the gate refuses writes while
+// it is active so the operator gets a clear refusal rather than an opaque 403.
+type Identity struct {
+	Name           string `toml:"name"`            // short handle used in config and on the CLI
+	ServiceAccount string `toml:"service_account"` // full SA email to impersonate
+	ReadOnly       bool   `toml:"readonly"`        // refuse writes locally while active
+	Description    string `toml:"description"`
 }
 
 // Profile is a stored set of database connection details attached to an Env, so
@@ -40,7 +58,22 @@ type Profile struct {
 // Config is the full declared set of environments. It is the single source of
 // truth; the discovery flow (init) only ever proposes entries into it.
 type Config struct {
-	Envs []Env `toml:"env"`
+	// DefaultIdentity names the Identity used for any environment that does not
+	// bind one of its own. Empty means "run as yourself" — the tool's behaviour
+	// before impersonation existed, and still the default for an untouched config.
+	DefaultIdentity string     `toml:"default_identity"`
+	Identities      []Identity `toml:"identity"`
+	Envs            []Env      `toml:"env"`
+}
+
+// FindIdentity returns the identity with the given name.
+func (c *Config) FindIdentity(name string) (*Identity, bool) {
+	for i := range c.Identities {
+		if c.Identities[i].Name == name {
+			return &c.Identities[i], true
+		}
+	}
+	return nil, false
 }
 
 const (

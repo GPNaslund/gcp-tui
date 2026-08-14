@@ -24,6 +24,34 @@ var DryRun bool
 // ErrDryRun is returned by Output/OutputInput/Inherit when DryRun is true.
 var ErrDryRun = errors.New("dry run: command not executed")
 
+// Impersonate is the service account every gcloud invocation runs as, or empty
+// to use the caller's own gcloud credentials. Each surface (CLI, cockpit, MCP
+// server) resolves it once at entry, the same way DryRun is set.
+//
+// It lives here rather than being threaded through the gcloud adapters because
+// this is the single choke point every gcloud call already passes through, and
+// because the flag it produces then appears in the echoed command line for free
+// — so the identity a command runs as is never hidden from the operator.
+var Impersonate string
+
+// impersonationFlag is the gcloud (and cloud-sql-proxy) flag name for running as
+// a service account.
+const impersonationFlag = "--impersonate-service-account"
+
+// withImpersonation appends the impersonation flag to a gcloud invocation.
+//
+// It is skipped for `gcloud auth ...`: those subcommands manage the credential
+// that impersonation is minted *from*, so impersonating there is either
+// meaningless (auth list) or actively breaks the flow (auth login). The
+// verification probe that does want it passes the flag explicitly as an ordinary
+// argument rather than relying on this.
+func withImpersonation(name string, args []string) []string {
+	if Impersonate == "" || name != "gcloud" || len(args) == 0 || args[0] == "auth" {
+		return args
+	}
+	return append(append([]string{}, args...), impersonationFlag+"="+Impersonate)
+}
+
 // dryRunOut is where dry-run command lines are printed. Tests replace it.
 var dryRunOut io.Writer = os.Stdout
 
@@ -42,6 +70,7 @@ func Echo(name string, args ...string) {
 // Output runs a command, echoing it first, and returns its stdout. On failure
 // the command's stderr is folded into the returned error (see runCaptured).
 func Output(name string, args ...string) ([]byte, error) {
+	args = withImpersonation(name, args)
 	if DryRun {
 		printDryRun(name, args...)
 		return nil, ErrDryRun
@@ -54,6 +83,7 @@ func Output(name string, args ...string) ([]byte, error) {
 // command — never the input. Use this for secret payloads so the value is never
 // visible in the process list or the echoed command line.
 func OutputInput(input []byte, name string, args ...string) ([]byte, error) {
+	args = withImpersonation(name, args)
 	if DryRun {
 		printDryRun(name, args...)
 		return nil, ErrDryRun
@@ -86,6 +116,7 @@ func runCaptured(cmd *exec.Cmd) ([]byte, error) {
 // Inherit runs a command wired to the current terminal, for interactive flows
 // such as `gcloud auth login`. It blocks until the command exits.
 func Inherit(name string, args ...string) error {
+	args = withImpersonation(name, args)
 	if DryRun {
 		printDryRun(name, args...)
 		return ErrDryRun
