@@ -64,6 +64,27 @@ type Config struct {
 	DefaultIdentity string     `toml:"default_identity"`
 	Identities      []Identity `toml:"identity"`
 	Envs            []Env      `toml:"env"`
+	Doctor          Doctor     `toml:"doctor"`
+}
+
+// Doctor holds the posture audit's own settings.
+type Doctor struct {
+	// Ignore lists check IDs to suppress. Several audit findings are judgement
+	// calls rather than defects — whether an environment should default to a
+	// write identity is the operator's call, not the tool's. A warning that
+	// cannot be dismissed is a warning you learn to scroll past, which costs the
+	// findings that do matter.
+	Ignore []string `toml:"ignore"`
+}
+
+// Ignored reports whether a check ID has been suppressed.
+func (d Doctor) Ignored(id string) bool {
+	for _, i := range d.Ignore {
+		if i == id {
+			return true
+		}
+	}
+	return false
 }
 
 // FindIdentity returns the identity with the given name.

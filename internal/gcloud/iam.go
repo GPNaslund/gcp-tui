@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"strings"
 
 	"github.com/gpnaslund/gcp-tui/internal/run"
 )
@@ -92,18 +91,5 @@ func ImpersonationWorks(serviceAccount string) (bool, string, error) {
 // account, so the operator can see what an identity can actually do rather than
 // trusting the readonly flag in their own config.
 func ServiceAccountRoles(project, serviceAccount string) ([]string, error) {
-	out, err := run.Output("gcloud", "projects", "get-iam-policy", project,
-		"--flatten=bindings[].members",
-		"--filter=bindings.members:serviceAccount:"+serviceAccount,
-		"--format=value(bindings.role)")
-	if err != nil {
-		return nil, err
-	}
-	var roles []string
-	for _, line := range strings.Split(string(out), "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			roles = append(roles, line)
-		}
-	}
-	return roles, nil
+	return MemberRoles(project, "serviceAccount:"+serviceAccount)
 }
