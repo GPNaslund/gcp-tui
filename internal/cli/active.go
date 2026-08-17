@@ -47,9 +47,50 @@ func applyIdentity(cfg *config.Config, env *config.Env) error {
 		return err
 	}
 	activeIdentity = res
-	run.Impersonate = res.ServiceAccount()
+	run.Impersonate = impersonationFor(cfg, res)
 	announceIdentity(res)
 	return nil
+}
+
+// impersonationFor turns a resolution into the value run.Impersonate carries.
+//
+// The interesting case is "no identity". When the config declares identities at
+// all, this tool is the thing deciding what each command runs as, so resolving
+// to none means "as you" and must be enforced against gcloud's own ambient
+// impersonation property — otherwise the banner says "you — full access" while
+// the call runs as whatever service account gcloud was globally configured with,
+// which for a cross-project command fails with a denial that names an account
+// the operator never chose here.
+//
+// When no identities are declared, gcp-tui is not managing identity at all and
+// has no business overriding a property the operator set deliberately.
+func impersonationFor(cfg *config.Config, res identity.Resolution) string {
+	if sa := res.ServiceAccount(); sa != "" {
+		return sa
+	}
+	if len(cfg.Identities) > 0 {
+		return run.NoImpersonation
+	}
+	return ""
+}
+
+// withEnvIdentity runs fn with the identity that env itself binds, restoring the
+// previous one afterwards. Commands spanning two environments use it so each
+// project is read through its own credential rather than one of them through the
+// other's — which fails outright when the two live in different projects.
+func withEnvIdentity(cfg *config.Config, env *config.Env, fn func() error) error {
+	res, err := identity.Resolve(cfg, env, flagIdentity)
+	if err != nil {
+		return err
+	}
+	prev := run.Impersonate
+	run.Impersonate = impersonationFor(cfg, res)
+	defer func() { run.Impersonate = prev }()
+	// Announced per environment for the same reason applyIdentity announces at
+	// all: a command that reads two projects under two credentials must not
+	// leave the operator guessing which was which.
+	announceIdentityFor(env.Name, res)
+	return fn()
 }
 
 // announceIdentity prints the one-line "acting as" banner, suppressed under
@@ -60,4 +101,13 @@ func announceIdentity(res identity.Resolution) {
 		return
 	}
 	fmt.Fprintln(bannerOut, identityBannerStyle.Render("acting as "+res.Label()))
+}
+
+// announceIdentityFor is the same banner for a call scoped to a named
+// environment, used by commands that touch more than one.
+func announceIdentityFor(env string, res identity.Resolution) {
+	if flagJSON {
+		return
+	}
+	fmt.Fprintln(bannerOut, identityBannerStyle.Render(env+": acting as "+res.Label()))
 }

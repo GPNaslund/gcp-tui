@@ -34,22 +34,45 @@ var ErrDryRun = errors.New("dry run: command not executed")
 // — so the identity a command runs as is never hidden from the operator.
 var Impersonate string
 
+// NoImpersonation means "run as the caller's own credentials, and say so to
+// gcloud explicitly".
+//
+// It exists because empty and unset are not the same thing once the operator
+// sets gcloud's own auth/impersonate_service_account property (or the matching
+// CLOUDSDK_ env var), which is the recommended posture: it makes every gcloud
+// call impersonate, including the ones this tool never sees. With that set,
+// omitting the flag no longer means "as you" — it means "as whatever gcloud was
+// configured to be". A command that resolved to no identity and announced
+// "acting as you — full access" would then be lying in the one direction that
+// matters.
+//
+// Passing the flag with an empty value overrides the property for that
+// invocation, because gcloud resolves flags above properties.
+const NoImpersonation = "\x00none"
+
 // impersonationFlag is the gcloud (and cloud-sql-proxy) flag name for running as
 // a service account.
 const impersonationFlag = "--impersonate-service-account"
 
 // withImpersonation appends the impersonation flag to a gcloud invocation.
 //
-// It is skipped for `gcloud auth ...`: those subcommands manage the credential
-// that impersonation is minted *from*, so impersonating there is either
-// meaningless (auth list) or actively breaks the flow (auth login). The
-// verification probe that does want it passes the flag explicitly as an ordinary
+// It is skipped for `gcloud auth ...` and `gcloud config ...`: those subcommands
+// manage the credential and the settings that impersonation is drawn *from*, so
+// impersonating there is either meaningless (auth list) or actively breaks the
+// flow (auth login). `config get auth/impersonate_service_account` is the sharp
+// case — the flag overrides the very property being read, so the answer would
+// always be the flag's own value rather than what is configured. The
+// verification probe that does want the flag passes it explicitly as an ordinary
 // argument rather than relying on this.
 func withImpersonation(name string, args []string) []string {
-	if Impersonate == "" || name != "gcloud" || len(args) == 0 || args[0] == "auth" {
+	if Impersonate == "" || name != "gcloud" || len(args) == 0 || args[0] == "auth" || args[0] == "config" {
 		return args
 	}
-	return append(append([]string{}, args...), impersonationFlag+"="+Impersonate)
+	sa := Impersonate
+	if sa == NoImpersonation {
+		sa = ""
+	}
+	return append(append([]string{}, args...), impersonationFlag+"="+sa)
 }
 
 // dryRunOut is where dry-run command lines are printed. Tests replace it.

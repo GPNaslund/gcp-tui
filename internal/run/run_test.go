@@ -189,3 +189,57 @@ func TestImpersonationAppearsInTheEchoedCommand(t *testing.T) {
 		t.Errorf("the impersonation flag must be visible in the printed command, got %q", buf.String())
 	}
 }
+
+// NoImpersonation must produce an explicitly empty flag rather than no flag:
+// with gcloud's auth/impersonate_service_account property set, omitting the flag
+// means "as that service account", not "as you".
+func TestWithImpersonation_noImpersonationOverridesAmbient(t *testing.T) {
+	orig := Impersonate
+	t.Cleanup(func() { Impersonate = orig })
+
+	Impersonate = NoImpersonation
+	got := withImpersonation("gcloud", []string{"secrets", "list"})
+	want := "--impersonate-service-account="
+	if len(got) != 3 || got[2] != want {
+		t.Errorf("withImpersonation = %v, want the last arg to be %q", got, want)
+	}
+}
+
+// Empty stays "add no flag at all": a config that declares no identities has no
+// business overriding a property the operator set deliberately.
+func TestWithImpersonation_emptyAddsNoFlag(t *testing.T) {
+	orig := Impersonate
+	t.Cleanup(func() { Impersonate = orig })
+
+	Impersonate = ""
+	if got := withImpersonation("gcloud", []string{"secrets", "list"}); len(got) != 2 {
+		t.Errorf("withImpersonation = %v, want the args untouched", got)
+	}
+}
+
+// `gcloud auth` manages the credential impersonation is minted from, so it is
+// exempt from the flag in both directions.
+func TestWithImpersonation_noImpersonationSkipsAuthSubcommands(t *testing.T) {
+	orig := Impersonate
+	t.Cleanup(func() { Impersonate = orig })
+
+	Impersonate = NoImpersonation
+	if got := withImpersonation("gcloud", []string{"auth", "list"}); len(got) != 2 {
+		t.Errorf("withImpersonation = %v, want auth left alone", got)
+	}
+}
+
+// `gcloud config get auth/impersonate_service_account` must be read without the
+// flag: the flag overrides the property, so the probe would report its own value
+// back and the audit would call a configured setup unconfigured.
+func TestWithImpersonation_skipsConfigSubcommand(t *testing.T) {
+	orig := Impersonate
+	t.Cleanup(func() { Impersonate = orig })
+
+	for _, imp := range []string{NoImpersonation, "sa@p.iam.gserviceaccount.com"} {
+		Impersonate = imp
+		if got := withImpersonation("gcloud", []string{"config", "get", "auth/impersonate_service_account"}); len(got) != 3 {
+			t.Errorf("Impersonate=%q: withImpersonation = %v, want the args untouched", imp, got)
+		}
+	}
+}

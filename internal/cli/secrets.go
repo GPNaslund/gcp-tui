@@ -122,13 +122,6 @@ func runDiff(envAName, envBName string) error {
 	if !ok {
 		return fmt.Errorf("no environment %q; run `gcp-tui list`", envAName)
 	}
-	// diff spans two environments, which may bind different identities. Rather
-	// than silently reading one project through the other's credential, resolve
-	// from the flag and the config default only — env-level bindings do not
-	// apply to a call that is not scoped to a single env.
-	if err := applyIdentity(cfg, nil); err != nil {
-		return err
-	}
 	envB, ok := cfg.Find(envBName)
 	if !ok {
 		return fmt.Errorf("no environment %q; run `gcp-tui list`", envBName)
@@ -138,12 +131,21 @@ func runDiff(envAName, envBName string) error {
 		return err
 	}
 
-	aSecrets, err := secretmanager.List(envA.Project)
-	if err != nil {
+	// diff spans two environments, which may bind different identities and live
+	// in different projects. Each side is read through its own environment's
+	// credential: one credential for both would need access to both projects,
+	// which is exactly what per-environment identities are there to avoid.
+	var aSecrets, bSecrets []secretmanager.Secret
+	if err := withEnvIdentity(cfg, envA, func() (err error) {
+		aSecrets, err = secretmanager.List(envA.Project)
+		return err
+	}); err != nil {
 		return err
 	}
-	bSecrets, err := secretmanager.List(envB.Project)
-	if err != nil {
+	if err := withEnvIdentity(cfg, envB, func() (err error) {
+		bSecrets, err = secretmanager.List(envB.Project)
+		return err
+	}); err != nil {
 		return err
 	}
 
