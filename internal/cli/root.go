@@ -12,6 +12,14 @@ import (
 
 // Execute runs the root command.
 func Execute() error {
+	err := newRoot().Execute()
+	if errors.Is(err, run.ErrDryRun) {
+		return nil
+	}
+	return err
+}
+
+func newRoot() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "gcp-tui",
 		Short: "Safe, transparent Cloud SQL Auth Proxy launcher for multiple GCP environments",
@@ -37,10 +45,6 @@ func Execute() error {
 	// showing it as the default in --help would be noise at best and misleading
 	// at worst. Blanking DefValue suppresses the "(default ...)" annotation.
 	root.PersistentFlags().Lookup("identity").DefValue = ""
-	root.AddCommand(initCmd(), doctorCmd(), upCmd(), downCmd(), listCmd(), profileCmd(), connCmd(), secretsCmd(), statusCmd(), logsCmd(), sqlCmd(), backupsCmd(), mcpCmd(), identityCmd())
-	err := root.Execute()
-	if errors.Is(err, run.ErrDryRun) {
-		return nil
-	}
-	return err
+	root.AddCommand(initCmd(), doctorCmd(), upCmd(), downCmd(), listCmd(), profileCmd(), connCmd(), secretsCmd(), statusCmd(), logsCmd(), sqlCmd(), backupsCmd(), mcpCmd(), identityCmd(), runCmd())
+	return root
 }

@@ -53,6 +53,23 @@ type Profile struct {
 	User    string `toml:"user"`
 	DBName  string `toml:"dbname"`
 	SSLMode string `toml:"sslmode"` // "disable" for the proxy's plaintext loopback hop
+
+	// IAMAuth logs this profile in with the active Google identity instead of a
+	// password. It is per profile because one instance often needs both: IAM for
+	// everyday reads, a password user for the rare write.
+	IAMAuth bool `toml:"iam_auth,omitempty"`
+}
+
+// Script is a command declared once, with the database and variables it needs,
+// so `gcp-tui run <name>` is all there is to type.
+type Script struct {
+	Name    string            `toml:"name"`
+	Command []string          `toml:"command"`
+	Env     string            `toml:"env"`     // name of the Env to tunnel to
+	Profile string            `toml:"profile"` // optional when the env has exactly one
+	URLEnv  string            `toml:"url_env"` // variable that receives the connection string
+	Secrets []string          `toml:"secrets,omitempty"`
+	Vars    map[string]string `toml:"vars,omitempty"` // plain values, never secrets
 }
 
 // Config is the full declared set of environments. It is the single source of
@@ -64,6 +81,7 @@ type Config struct {
 	DefaultIdentity string     `toml:"default_identity"`
 	Identities      []Identity `toml:"identity"`
 	Envs            []Env      `toml:"env"`
+	Scripts         []Script   `toml:"script,omitempty"`
 	Doctor          Doctor     `toml:"doctor"`
 }
 
@@ -168,6 +186,23 @@ func (c *Config) Find(name string) (*Env, bool) {
 		}
 	}
 	return nil, false
+}
+
+// FindScript returns the declared script with the given name.
+func (c *Config) FindScript(name string) (*Script, bool) {
+	for i := range c.Scripts {
+		if c.Scripts[i].Name == name {
+			return &c.Scripts[i], true
+		}
+	}
+	return nil, false
+}
+
+// ForProfile returns the environment as this profile connects to it: IAM login
+// is on when either of them asks for it.
+func (e Env) ForProfile(p Profile) Env {
+	e.IAMAuth = e.IAMAuth || p.IAMAuth
+	return e
 }
 
 // NextSlot returns the next reserved (address, port) not already claimed by an
