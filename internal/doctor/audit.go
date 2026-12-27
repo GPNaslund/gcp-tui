@@ -486,19 +486,23 @@ var readOnlyRolePatterns = []string{".viewer", ".reader", ".get"}
 // pattern. Kept deliberately short: every entry here is a role someone decided
 // is safe, and that decision is only as good as the reading behind it.
 var readOnlyRoleExceptions = map[string]bool{
-	"roles/viewer":                          true,
-	"roles/browser":                         true,
-	"roles/secretmanager.secretAccessor":    true, // reads values; project-wide use has its own check
-	"roles/iam.securityReviewer":            true,
+	"roles/viewer":                       true,
+	"roles/browser":                      true,
+	"roles/secretmanager.secretAccessor": true, // reads values; project-wide use has its own check
+	"roles/iam.securityReviewer":         true,
+	// These two only open the door to a database. What the account may do inside is
+	// decided by its database role, which IAM cannot show and this audit does not check.
+	"roles/cloudsql.client":                 true,
+	"roles/cloudsql.instanceUser":           true,
 	"roles/serviceusage.serviceUsageViewer": true,
 }
 
 // writeRoles returns the roles a read-only identity should not hold.
 //
 // It is an allowlist, not a denylist, and that inversion is the point: a
-// denylist of *.admin and owner/editor passes roles/cloudsql.editor,
-// roles/cloudsql.client and roles/secretmanager.secretVersionAdder, which is
-// exactly the drift readonly-identity-has-write-roles exists to catch. An
+// denylist of *.admin and owner/editor passes roles/cloudsql.editor and
+// roles/secretmanager.secretVersionAdder, which is exactly the drift
+// readonly-identity-has-write-roles exists to catch. An
 // unrecognised role — including every custom role, whose permissions cannot be
 // judged from its name — is reported, so this fails closed the way gate.Decide
 // does with its zero value.

@@ -276,7 +276,7 @@ func TestAudit_readonlyIdentityWithOnlyReadRolesIsClean(t *testing.T) {
 	stubProbes{
 		ambient: roSA, adcSA: roSA, adcOK: true, works: true,
 		roles: map[string][]string{
-			"serviceAccount:" + roSA: {"roles/cloudsql.viewer", "roles/logging.viewer", "roles/secretmanager.secretAccessor", "roles/browser"},
+			"serviceAccount:" + roSA: {"roles/cloudsql.viewer", "roles/logging.viewer", "roles/secretmanager.secretAccessor", "roles/browser", "roles/cloudsql.client", "roles/cloudsql.instanceUser"},
 		},
 	}.install(t)
 
@@ -290,7 +290,6 @@ func TestAudit_readonlyIdentityWithOnlyReadRolesIsClean(t *testing.T) {
 func TestAudit_readonlyIdentityHoldingUnobviousWriteRoles(t *testing.T) {
 	for _, role := range []string{
 		"roles/cloudsql.editor",
-		"roles/cloudsql.client",
 		"roles/secretmanager.secretVersionAdder",
 		"roles/storage.objectCreator",
 	} {
