@@ -72,6 +72,7 @@ Beyond the proxy-control basics (`up`/`down`/`conn`/`profile`/`secrets`), the CL
 - **`logs <env>`** — `gcloud logging read` scoped to the environment's Cloud SQL instance, bounded by default. Flags: `--since` (gcloud freshness, default `1h`), `--severity` (e.g. `ERROR`), `--grep`, `--limit` (default `50`).
 - **`sql databases|users|describe <env>`** — list databases, list users, or describe the instance (version, region, state, tier, availability, disk, backup config, IPs).
 - **`backups list <env>`** — list automated and on-demand backups. **`backups create <env>`** takes an on-demand backup (a gated write — see below). There is deliberately **no restore**.
+- **`run <script>`** or **`run <env> -- <command...>`** — run a command with a database tunnel that closes when the command ends. The connection string is in `DATABASE_URL`, or the variable the script names. With a read-only identity and an `iam_auth = true` profile it needs no terminal, so an agent can use it; the database role decides what it reads. Any other run on a protected environment needs a human at a terminal.
 - **`gcloud <env> <args...>`** — any gcloud command, in the environment's project, as the environment's identity. **The role decides what it may do**: there is no prompt and no write gate on this route, also not for a protected environment. It refuses to run without an identity. Name another role with `gcp-tui --identity <name> gcloud ...`. `gcloud auth` and `gcloud config` act on your local login, not on GCP, so no role limits them.
 
 ## Agent-friendly

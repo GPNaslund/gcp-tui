@@ -251,6 +251,12 @@ environment's role, and the user can see that from the command.
 `--dry-run` goes before `gcloud`; after it, it is gcloud's own argument. Don't run `auth` or `config`
 this way: they act on the user's own login, which no role limits.
 
+To read a database, use `gcp-tui run`. It opens the tunnel, puts the connection string in
+`DATABASE_URL` and closes the tunnel afterwards:
+
+    gcp-tui run <script>                                  # one the user named in the config
+    gcp-tui run prod --profile iam-read -- ./report.py
+
 The role decides what it may do, and nothing asks first. If it is denied, report that and stop.
 Pass `--identity` only when the user told you which one to use.
 

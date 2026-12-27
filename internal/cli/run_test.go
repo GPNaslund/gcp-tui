@@ -203,8 +203,22 @@ func TestRunPortBusy(t *testing.T) {
 	t.Error("the script got no URL")
 }
 
+// The role is the limit: a read-only identity with IAM login needs no terminal.
+func TestRunReadOnlyRoleNeedsNoTerminal(t *testing.T) {
+	f := newRunFixture(t)
+	stubGate(t, false, false, false)
+	if err := f.run("report"); err != nil {
+		t.Fatal(err)
+	}
+	if !has(f.seen(t), "args=") {
+		t.Error("the script did not run")
+	}
+}
+
 func TestRunNeedsTTY(t *testing.T) {
 	f := newRunFixture(t)
+	f.cfg.Identities[0].ReadOnly = false
+	f.save(t)
 	stubGate(t, false, true, true)
 	root := newRoot()
 	root.SetArgs([]string{"--yes", "run", "report"})

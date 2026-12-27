@@ -181,19 +181,18 @@ func runScript(cfg *config.Config, s config.Script) error {
 	return nil
 }
 
-// authorizeRun applies the same terminal rule as every other protected action.
-// Reading a protected database through a read-only identity with IAM login needs
-// no typed name: that login cannot do more than the identity was given. An
-// identity that names no account does not count, since the tunnel would then run
-// as the operator.
+// authorizeRun lets a read-only identity with IAM login run without a prompt or a
+// terminal: that login can do no more than the role was given. An identity that
+// names no account does not count, since the tunnel would then run as the operator.
+// Every other run follows the same terminal rule as a write.
 func authorizeRun(env config.Env) error {
+	if env.IAMAuth && activeIdentity.ReadOnly() && activeIdentity.ServiceAccount() != "" {
+		return nil
+	}
 	switch gate.Decide(env.Confirm, stdinIsTTY(), flagYes, false) {
 	case gate.Allow:
 		return nil
 	case gate.TypedConfirm:
-		if env.IAMAuth && activeIdentity.ReadOnly() && activeIdentity.ServiceAccount() != "" {
-			return nil
-		}
 		if !confirmFn(env.Name) {
 			return fmt.Errorf("aborted: confirmation did not match %q", env.Name)
 		}
