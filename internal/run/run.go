@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -63,7 +64,8 @@ const impersonationFlag = "--impersonate-service-account"
 // case — the flag overrides the very property being read, so the answer would
 // always be the flag's own value rather than what is configured. The
 // verification probe that does want the flag passes it explicitly as an ordinary
-// argument rather than relying on this.
+// argument rather than relying on this. `gcp-tui gcloud` puts --project first, so
+// the flag is always added there.
 func withImpersonation(name string, args []string) []string {
 	if Impersonate == "" || name != "gcloud" || len(args) == 0 || args[0] == "auth" || args[0] == "config" {
 		return args
@@ -72,7 +74,13 @@ func withImpersonation(name string, args []string) []string {
 	if sa == NoImpersonation {
 		sa = ""
 	}
-	return append(append([]string{}, args...), impersonationFlag+"="+sa)
+	// Before a "--", since gcloud hands everything after it to another program. An
+	// identity placed there would be lost, and the call would run as the operator.
+	end := len(args)
+	if i := slices.Index(args, "--"); i >= 0 {
+		end = i
+	}
+	return slices.Concat(args[:end], []string{impersonationFlag + "=" + sa}, args[end:])
 }
 
 // Env is extra environment for a single invocation, in "K=V" form. It exists

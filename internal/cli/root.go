@@ -45,6 +45,6 @@ func newRoot() *cobra.Command {
 	// showing it as the default in --help would be noise at best and misleading
 	// at worst. Blanking DefValue suppresses the "(default ...)" annotation.
 	root.PersistentFlags().Lookup("identity").DefValue = ""
-	root.AddCommand(initCmd(), doctorCmd(), upCmd(), downCmd(), listCmd(), profileCmd(), connCmd(), secretsCmd(), statusCmd(), logsCmd(), sqlCmd(), backupsCmd(), mcpCmd(), identityCmd(), runCmd())
+	root.AddCommand(initCmd(), doctorCmd(), upCmd(), downCmd(), listCmd(), profileCmd(), connCmd(), secretsCmd(), statusCmd(), logsCmd(), sqlCmd(), backupsCmd(), mcpCmd(), identityCmd(), runCmd(), gcloudCmd())
 	return root
 }
