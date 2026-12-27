@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 
 	"github.com/gpnaslund/gcp-tui/internal/run"
 )
@@ -73,11 +72,10 @@ func ActiveAccount() (string, bool, error) {
 // proxy authenticates with ADC, not the gcloud user credential, so this is a
 // distinct check.
 func ADCExists() (bool, error) {
-	home, err := os.UserHomeDir()
+	path, err := adcPath()
 	if err != nil {
 		return false, err
 	}
-	path := filepath.Join(home, ".config", "gcloud", "application_default_credentials.json")
 	_, err = os.Stat(path)
 	switch {
 	case err == nil:

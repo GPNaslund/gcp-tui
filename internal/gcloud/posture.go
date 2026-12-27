@@ -35,11 +35,10 @@ func ConfigGet(property string) (string, error) {
 // `--impersonate-service-account` has type "impersonated_service_account" and
 // carries the target in service_account_impersonation_url.
 func ADCImpersonation() (string, bool, error) {
-	home, err := os.UserHomeDir()
+	path, err := adcPath()
 	if err != nil {
 		return "", false, err
 	}
-	path := filepath.Join(home, ".config", "gcloud", "application_default_credentials.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -60,6 +59,17 @@ func ADCImpersonation() (string, bool, error) {
 		return "", false, nil
 	}
 	return serviceAccountFromImpersonationURL(adc.URL), true, nil
+}
+
+// adcPath is where Application Default Credentials live for this process. It
+// follows CLOUDSDK_CONFIG (see ConfigDir), so an audit run inside the agent's
+// gcloud home reads the agent's ADC and not the operator's.
+func adcPath() (string, error) {
+	dir, err := ConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "application_default_credentials.json"), nil
 }
 
 // serviceAccountFromImpersonationURL pulls the account out of the IAM

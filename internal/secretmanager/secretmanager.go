@@ -52,9 +52,40 @@ func Access(project, name string) (string, error) {
 	out, err := run.Output("gcloud", "secrets", "versions", "access", "latest",
 		"--secret", name, "--project", project)
 	if err != nil {
-		return "", err
+		return "", accessDenialHint(project, name, err)
 	}
 	return string(out), nil
+}
+
+// accessDenialHint turns the 403 a read-only identity gets here into the answer
+// to it.
+//
+// The read-only role set grants secretmanager.viewer, which lists secrets but
+// cannot read a value — deliberately, because secretAccessor at project level
+// means "can read every credential in the project", and `doctor` flags exactly
+// that as protected-env-project-wide-secret-access. Without this message the
+// obvious fix for the 403 is the project-wide grant, so the tool would create
+// the pressure and then warn about the result. The per-secret binding is the
+// intended path and this is where it is cheapest to say so.
+func accessDenialHint(project, name string, err error) error {
+	if !isPermissionDenied(err) {
+		return err
+	}
+	member := "serviceAccount:" + run.Impersonate
+	if run.Impersonate == "" || run.Impersonate == run.NoImpersonation {
+		member = "<your identity>"
+	}
+	return fmt.Errorf("%w\n\nThe identity can list secrets but not read values. Grant it this one secret, "+
+		"rather than every secret in %s:\n  gcloud secrets add-iam-policy-binding %s --project %s "+
+		"--member=%s --role=roles/secretmanager.secretAccessor",
+		err, project, name, project, member)
+}
+
+func isPermissionDenied(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "PERMISSION_DENIED") ||
+		strings.Contains(msg, "Permission denied") ||
+		strings.Contains(msg, "does not have permission")
 }
 
 // Exists reports whether name is present in project's secret list. On error it

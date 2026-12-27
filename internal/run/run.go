@@ -75,13 +75,58 @@ func withImpersonation(name string, args []string) []string {
 	return append(append([]string{}, args...), impersonationFlag+"="+sa)
 }
 
-// dryRunOut is where dry-run command lines are printed. Tests replace it.
-var dryRunOut io.Writer = os.Stdout
+// Env is extra environment for a single invocation, in "K=V" form. It exists
+// for the one case that needs it: pointing a gcloud call at a different gcloud
+// home with CLOUDSDK_CONFIG, which is a per-command decision rather than a
+// process-wide one. The assignments are echoed as a prefix on the command line,
+// so a command that runs against another config directory says so.
+type Env []string
+
+func (e Env) prefix() string {
+	if len(e) == 0 {
+		return ""
+	}
+	return strings.Join(e, " ") + " "
+}
+
+func (e Env) apply(cmd *exec.Cmd) *exec.Cmd {
+	if len(e) > 0 {
+		cmd.Env = append(os.Environ(), e...)
+	}
+	return cmd
+}
+
+// OutputEnv is Output with extra environment. See Env.
+func OutputEnv(env Env, name string, args ...string) ([]byte, error) {
+	args = withImpersonation(name, args)
+	if DryRun {
+		printDryRun(env.prefix()+name, args...)
+		return nil, ErrDryRun
+	}
+	Echo(env.prefix()+name, args...)
+	return runCaptured(env.apply(exec.Command(name, args...)))
+}
+
+// InheritEnv is Inherit with extra environment. See Env.
+func InheritEnv(env Env, name string, args ...string) error {
+	args = withImpersonation(name, args)
+	if DryRun {
+		printDryRun(env.prefix()+name, args...)
+		return ErrDryRun
+	}
+	Echo(env.prefix()+name, args...)
+	cmd := env.apply(exec.Command(name, args...))
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return cmd.Run()
+}
+
+// DryRunOut is where dry-run command lines are printed. Tests replace it.
+var DryRunOut io.Writer = os.Stdout
 
 // printDryRun prints "name args..." to dryRunOut with no ANSI styling.
 func printDryRun(name string, args ...string) {
 	line := strings.TrimSpace(name + " " + strings.Join(args, " "))
-	fmt.Fprintln(dryRunOut, line)
+	fmt.Fprintln(DryRunOut, line)
 }
 
 // Echo prints the exact command that is about to run, to stderr, dimmed.

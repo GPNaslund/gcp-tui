@@ -13,10 +13,10 @@ func setupDryRun(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	buf := &bytes.Buffer{}
 	DryRun = true
-	dryRunOut = buf
+	DryRunOut = buf
 	t.Cleanup(func() {
 		DryRun = false
-		dryRunOut = os.Stdout
+		DryRunOut = os.Stdout
 	})
 	return buf
 }

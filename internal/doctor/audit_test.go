@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/gpnaslund/gcp-tui/internal/config"
+	"github.com/gpnaslund/gcp-tui/internal/gcloud"
 )
 
 // stubProbes replaces every outside-world lookup with fixed answers and
@@ -22,15 +23,22 @@ type stubProbes struct {
 	roles         map[string][]string
 	tokenCreators []string
 	works         bool
+	// denyPolicy is whether a deny policy names the account. The zero value is
+	// inverted deliberately: every stub describes the safe world unless it says
+	// otherwise, and "no deny policy" is the finding.
+	noDenyPolicy bool
+	userKeys     []string
 }
 
 func (s stubProbes) install(t *testing.T) {
 	t.Helper()
 	origGet, origADC, origAcct := probeConfigGet, probeADCImpersonation, probeActiveAccount
 	origRoles, origCreators, origWorks := probeMemberRoles, probeTokenCreators, probeImpersonationWorks
+	origDenied, origKeys := probeDeniedPermissions, probeUserManagedKeys
 	t.Cleanup(func() {
 		probeConfigGet, probeADCImpersonation, probeActiveAccount = origGet, origADC, origAcct
 		probeMemberRoles, probeTokenCreators, probeImpersonationWorks = origRoles, origCreators, origWorks
+		probeDeniedPermissions, probeUserManagedKeys = origDenied, origKeys
 	})
 
 	account, hasAccount := s.account, s.hasAccount
@@ -44,6 +52,13 @@ func (s stubProbes) install(t *testing.T) {
 	probeMemberRoles = func(_, member string) ([]string, error) { return s.roles[member], nil }
 	probeTokenCreators = func(string, string) ([]string, error) { return s.tokenCreators, nil }
 	probeImpersonationWorks = func(string) (bool, string, error) { return s.works, "denied", nil }
+	probeDeniedPermissions = func(string, string) ([]string, bool, error) {
+		if s.noDenyPolicy {
+			return nil, false, nil
+		}
+		return gcloud.ReadOnlyDeniedPermissions, true, nil
+	}
+	probeUserManagedKeys = func(string) ([]string, error) { return s.userKeys, nil }
 }
 
 const (
@@ -261,12 +276,67 @@ func TestAudit_readonlyIdentityWithOnlyReadRolesIsClean(t *testing.T) {
 	stubProbes{
 		ambient: roSA, adcSA: roSA, adcOK: true, works: true,
 		roles: map[string][]string{
-			"serviceAccount:" + roSA: {"roles/viewer", "roles/cloudsql.client", "roles/secretmanager.secretAccessor"},
+			"serviceAccount:" + roSA: {"roles/cloudsql.viewer", "roles/logging.viewer", "roles/secretmanager.secretAccessor", "roles/browser"},
 		},
 	}.install(t)
 
 	if got := Audit(healthyConfig(), true); has(got, "readonly-identity-has-write-roles") {
 		t.Errorf("read roles flagged as write: %v", ids(got))
+	}
+}
+
+// The roles the old denylist let through. Each one grants a write that the
+// readonly flag claims is impossible, and none of them ends in Admin.
+func TestAudit_readonlyIdentityHoldingUnobviousWriteRoles(t *testing.T) {
+	for _, role := range []string{
+		"roles/cloudsql.editor",
+		"roles/cloudsql.client",
+		"roles/secretmanager.secretVersionAdder",
+		"roles/storage.objectCreator",
+	} {
+		t.Run(role, func(t *testing.T) {
+			stubProbes{
+				ambient: roSA, adcSA: roSA, adcOK: true, works: true,
+				roles: map[string][]string{"serviceAccount:" + roSA: {"roles/cloudsql.viewer", role}},
+			}.install(t)
+
+			c := find(t, Audit(healthyConfig(), true), "readonly-identity-has-write-roles")
+			if !strings.Contains(c.Finding, role) {
+				t.Errorf("finding should name %s, got %q", role, c.Finding)
+			}
+			if strings.Contains(c.Finding, "roles/cloudsql.viewer") {
+				t.Errorf("viewer role should not be reported as a write role: %q", c.Finding)
+			}
+		})
+	}
+}
+
+// An unrecognised role fails closed: the audit cannot judge what it does not
+// know, and reporting is the safe direction.
+func TestAudit_unknownRoleOnReadonlyIdentityIsReported(t *testing.T) {
+	stubProbes{
+		ambient: roSA, adcSA: roSA, adcOK: true, works: true,
+		roles: map[string][]string{"serviceAccount:" + roSA: {"roles/run.invoker"}},
+	}.install(t)
+
+	c := find(t, Audit(healthyConfig(), true), "readonly-identity-has-write-roles")
+	if !strings.Contains(c.Finding, "roles/run.invoker") {
+		t.Errorf("unknown role should be reported, got %q", c.Finding)
+	}
+}
+
+// The operator check keeps its own, narrower notion of "broad": an operator
+// holding roles/logging.logWriter is not a finding, holding owner is.
+func TestAudit_operatorNarrowWriteRolesAreNotBroad(t *testing.T) {
+	stubProbes{
+		ambient: roSA, adcSA: roSA, adcOK: true, works: true,
+		roles: map[string][]string{
+			"user:gustav@example.com": {"roles/logging.logWriter", "roles/iam.serviceAccountTokenCreator"},
+		},
+	}.install(t)
+
+	if got := Audit(healthyConfig(), true); has(got, "operator-holds-broad-access") {
+		t.Errorf("narrow operator roles reported as broad: %v", ids(got))
 	}
 }
 
@@ -374,5 +444,62 @@ func TestSuggestedAmbient_neverSuggestsAWriteIdentity(t *testing.T) {
 	}
 	if got := suggestedAmbient(cfg); got != "" {
 		t.Errorf("suggestedAmbient = %q, want empty rather than a write account", got)
+	}
+}
+
+func TestAudit_denyPolicyAbsent(t *testing.T) {
+	stubProbes{
+		ambient: roSA, adcSA: roSA, adcOK: true, works: true, noDenyPolicy: true,
+		roles: map[string][]string{"serviceAccount:" + roSA: {"roles/cloudsql.viewer"}},
+	}.install(t)
+
+	c := find(t, Audit(healthyConfig(), true), "deny-policy-absent")
+	if !c.Deep {
+		t.Error("check should be marked Deep")
+	}
+	if !strings.Contains(c.Detail, "allow-side") {
+		t.Errorf("detail should say why an allow-only posture is the problem, got %q", c.Detail)
+	}
+}
+
+// A deny policy is only meaningful on an identity that claims to be read-only;
+// a write identity is supposed to be able to write.
+func TestAudit_denyPolicyNotRequiredOnWriteIdentity(t *testing.T) {
+	cfg := healthyConfig()
+	cfg.Envs[0].Identity = "rw"
+	stubProbes{
+		ambient: roSA, adcSA: roSA, adcOK: true, works: true, noDenyPolicy: true,
+		roles: map[string][]string{"serviceAccount:" + rwSA: {"roles/cloudsql.admin"}},
+	}.install(t)
+
+	if got := Audit(cfg, true); has(got, "deny-policy-absent") {
+		t.Errorf("write identity should not need a deny policy: %v", ids(got))
+	}
+}
+
+func TestAudit_userManagedKeysOnReadonlyIdentity(t *testing.T) {
+	stubProbes{
+		ambient: roSA, adcSA: roSA, adcOK: true, works: true,
+		userKeys: []string{"abc123"},
+		roles:    map[string][]string{"serviceAccount:" + roSA: {"roles/cloudsql.viewer"}},
+	}.install(t)
+
+	c := find(t, Audit(healthyConfig(), true), "readonly-identity-has-user-keys")
+	if !strings.Contains(c.Finding, "1 user-managed key") {
+		t.Errorf("finding should count the keys, got %q", c.Finding)
+	}
+	if !strings.Contains(c.Detail, "disableServiceAccountKeyCreation") {
+		t.Errorf("detail should name the org policy, got %q", c.Detail)
+	}
+}
+
+func TestAudit_noUserManagedKeysIsQuiet(t *testing.T) {
+	stubProbes{
+		ambient: roSA, adcSA: roSA, adcOK: true, works: true,
+		roles: map[string][]string{"serviceAccount:" + roSA: {"roles/cloudsql.viewer"}},
+	}.install(t)
+
+	if got := Audit(healthyConfig(), true); has(got, "readonly-identity-has-user-keys") {
+		t.Errorf("no keys should raise nothing: %v", ids(got))
 	}
 }

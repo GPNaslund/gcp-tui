@@ -55,6 +55,8 @@ var (
 	probeMemberRoles        = gcloud.MemberRoles
 	probeTokenCreators      = gcloud.TokenCreators
 	probeImpersonationWorks = gcloud.ImpersonationWorks
+	probeDeniedPermissions  = gcloud.DeniedPermissions
+	probeUserManagedKeys    = gcloud.UserManagedKeys
 )
 
 // gcloudImpersonationProperty is the config property that makes every gcloud
@@ -270,6 +272,44 @@ func auditGCP(cfg *config.Config, add func(Check)) {
 			}
 		}
 
+		if id.ReadOnly {
+			if _, found, err := probeDeniedPermissions(use.project, id.ServiceAccount); err == nil {
+				add(Check{
+					ID:       "deny-policy-absent",
+					Severity: Warn,
+					Deep:     true,
+					OK:       found,
+					Env:      use.env,
+					Finding:  "no IAM deny policy in " + use.project + " names " + id.Name,
+					Detail: "Every other control here is allow-side, and an allow-side posture degrades " +
+						"silently: the roles are right today and one binding added next month widens " +
+						"them with nothing to notice. A deny policy beats every allow, including " +
+						"roles/owner, so it is the only control that still holds after that. " +
+						"`gcp-tui identity setup` offers to create one; for an existing identity, " +
+						"`gcloud iam policies create` with an attachment point of " +
+						gcloud.DenyPolicyAttachmentPoint(use.project) + " is the command.",
+				})
+			}
+
+			if keys, err := probeUserManagedKeys(id.ServiceAccount); err == nil && len(keys) > 0 {
+				add(Check{
+					ID:       "readonly-identity-has-user-keys",
+					Severity: Warn,
+					Deep:     true,
+					Env:      use.env,
+					Finding:  fmt.Sprintf("%s has %d user-managed key(s)", id.Name, len(keys)),
+					Detail: "A downloaded JSON key is a permanent credential. It works with no gcloud " +
+						"config, no impersonation grant and no expiry, so one key defeats the " +
+						"short-lived-token argument this whole model rests on — and nothing in the " +
+						"audit can tell you where a copy of it now lives. " +
+						"constraints/iam.disableServiceAccountKeyCreation is the org policy that stops " +
+						"the next one; this tool does not set org policy.",
+					Fix: []string{"gcloud", "iam", "service-accounts", "keys", "list",
+						"--iam-account=" + id.ServiceAccount, "--managed-by=user"},
+				})
+			}
+		}
+
 		if use.confirm && hasRole(roles, "roles/secretmanager.secretAccessor") {
 			add(Check{
 				ID:       "protected-env-project-wide-secret-access",
@@ -322,7 +362,7 @@ func auditOperatorAccess(uses []identityUse, add func(Check)) {
 		if err != nil {
 			continue // auditGCP reports the unreadable project once, as audit-incomplete
 		}
-		wide := writeRoles(roles)
+		wide := broadRoles(roles)
 		if len(wide) == 0 {
 			continue
 		}
@@ -437,11 +477,52 @@ func fixLoginADC(sa string) []string {
 	return []string{"gcloud", "auth", "application-default", "login", "--impersonate-service-account=" + sa}
 }
 
-// writeRoles returns the roles a read-only identity should not hold. Basic
-// owner/editor and any *.admin role are decisive; a custom role is listed
-// because its permissions cannot be judged from the name alone, and a role that
-// needed defining is more likely to grant something than not.
+// readOnlyRolePatterns are the suffixes that make a predefined role readable
+// but not writable. GCP's naming is consistent enough for these three to carry
+// the allowlist: a role ending .viewer, .reader or .get grants no mutation.
+var readOnlyRolePatterns = []string{".viewer", ".reader", ".get"}
+
+// readOnlyRoleExceptions are the read-only roles whose names do not follow the
+// pattern. Kept deliberately short: every entry here is a role someone decided
+// is safe, and that decision is only as good as the reading behind it.
+var readOnlyRoleExceptions = map[string]bool{
+	"roles/viewer":                          true,
+	"roles/browser":                         true,
+	"roles/secretmanager.secretAccessor":    true, // reads values; project-wide use has its own check
+	"roles/iam.securityReviewer":            true,
+	"roles/serviceusage.serviceUsageViewer": true,
+}
+
+// writeRoles returns the roles a read-only identity should not hold.
+//
+// It is an allowlist, not a denylist, and that inversion is the point: a
+// denylist of *.admin and owner/editor passes roles/cloudsql.editor,
+// roles/cloudsql.client and roles/secretmanager.secretVersionAdder, which is
+// exactly the drift readonly-identity-has-write-roles exists to catch. An
+// unrecognised role — including every custom role, whose permissions cannot be
+// judged from its name — is reported, so this fails closed the way gate.Decide
+// does with its zero value.
 func writeRoles(roles []string) []string {
+	var out []string
+	for _, r := range roles {
+		if isReadOnlyRole(r) {
+			continue
+		}
+		if strings.HasPrefix(r, "projects/") || strings.HasPrefix(r, "organizations/") {
+			out = append(out, r+" (custom)")
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// broadRoles returns the roles that make a *human* account a wide blast radius.
+// It stays a denylist on purpose, and is not writeRoles: the operator is
+// supposed to hold write roles — someone has to administer the project — so
+// listing every non-viewer role they hold would turn operator-holds-broad-access
+// into noise. Owner, editor, admin and custom roles are the ones worth naming.
+func broadRoles(roles []string) []string {
 	var out []string
 	for _, r := range roles {
 		switch {
@@ -454,6 +535,21 @@ func writeRoles(roles []string) []string {
 		}
 	}
 	return out
+}
+
+func isReadOnlyRole(role string) bool {
+	if readOnlyRoleExceptions[role] {
+		return true
+	}
+	if !strings.HasPrefix(role, "roles/") {
+		return false // custom roles are never judged by name
+	}
+	for _, suffix := range readOnlyRolePatterns {
+		if strings.HasSuffix(role, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasRole(roles []string, want string) bool {

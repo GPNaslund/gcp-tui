@@ -15,14 +15,55 @@ import (
 	"github.com/gpnaslund/gcp-tui/internal/run"
 )
 
-// readonlyRoles is the tight alternative to roles/viewer: just enough to do
-// everything this tool's read surfaces do, and nothing else. roles/viewer is
-// broader — it can read every resource in the project, including other services'
-// data — so it is offered as the convenient default rather than the safe one.
-var readonlyRoles = []string{
-	"roles/cloudsql.viewer",
-	"roles/logging.viewer",
-	"roles/secretmanager.viewer",
+// A read-only identity is read-only *for a purpose*. The Cloud SQL set and the
+// Terraform-plan set overlap barely at all, and one account cannot honestly be
+// both: granting the union to be helpful is how an identity ends up with more
+// than anyone intended, which is the drift the audit exists to catch.
+type rolePurpose struct {
+	key         string
+	title       string
+	description string
+	roles       []string
+}
+
+var rolePurposes = []rolePurpose{
+	{
+		key:   "cloudsql",
+		title: "Cloud SQL reads — what gcp-tui itself does",
+		description: "Instances, databases, users, backups, logs and secret names. " +
+			"Tighter than roles/viewer, which can read every resource in the project.",
+		roles: []string{
+			"roles/cloudsql.viewer",
+			"roles/logging.viewer",
+			"roles/secretmanager.viewer",
+		},
+	},
+	{
+		key:   "terraform-plan",
+		title: "Terraform plan — read infrastructure, change nothing",
+		description: "Compute and load-balancer reads plus the state bucket. " +
+			"`terraform plan` works; `apply` fails, which is the point.",
+		roles: []string{
+			"roles/compute.viewer",
+			"roles/storage.objectViewer",
+			"roles/browser",
+		},
+	},
+	{
+		key:         "viewer",
+		title:       "roles/viewer — read everything in the project",
+		description: "Convenient, not tight: it reads every resource in the project, data included.",
+		roles:       []string{"roles/viewer"},
+	},
+}
+
+func findPurpose(key string) rolePurpose {
+	for _, p := range rolePurposes {
+		if p.key == key {
+			return p
+		}
+	}
+	return rolePurposes[0]
 }
 
 func identityCmd() *cobra.Command {
@@ -206,7 +247,11 @@ func identitySetupCmd() *cobra.Command {
 		Short: "Create a low-privilege service account and configure it as an identity",
 		Long: "Walks through creating a service account, granting it read-only roles, and\n" +
 			"granting your own account permission to impersonate it — showing every gcloud\n" +
-			"command before it runs. Requires an interactive terminal.",
+			"command before it runs. Requires an interactive terminal.\n\n" +
+			"It then offers the two controls that bind what gcp-tui never sees: an IAM deny\n" +
+			"policy, which holds even if the account is granted more roles later, and a\n" +
+			"separate gcloud home whose ADC impersonates too, so Terraform, client libraries\n" +
+			"and an agent's own shell act as the read-only account as well.",
 		RunE: func(_ *cobra.Command, _ []string) error { return runIdentitySetup() },
 	}
 }
@@ -251,14 +296,19 @@ func runIdentitySetup() error {
 
 	saID := "gcp-tui-readonly"
 	idName := "readonly"
-	tightRoles := true
+	purposeKey := rolePurposes[0].key
+	purposeOpts := make([]huh.Option[string], 0, len(rolePurposes))
+	for _, p := range rolePurposes {
+		purposeOpts = append(purposeOpts, huh.NewOption(p.title, p.key))
+	}
 	form := huh.NewForm(huh.NewGroup(
 		huh.NewInput().Title("Service account id").Description("the part before the @").Value(&saID),
 		huh.NewInput().Title("Identity name").Description("the short handle you'll pass to --identity").Value(&idName),
-		huh.NewConfirm().
-			Title("Grant only the roles gcp-tui needs?").
-			Description("Yes: cloudsql.viewer + logging.viewer + secretmanager.viewer.\nNo: roles/viewer, which can read everything in the project.").
-			Value(&tightRoles),
+		huh.NewSelect[string]().
+			Title("What is this identity for?").
+			Description("Different jobs need different reads; one account cannot honestly be both.").
+			Options(purposeOpts...).
+			Value(&purposeKey),
 	))
 	if err := form.Run(); err != nil {
 		return err
@@ -271,10 +321,8 @@ func runIdentitySetup() error {
 		return fmt.Errorf("identity %q already exists in your config", idName)
 	}
 
-	roles := readonlyRoles
-	if !tightRoles {
-		roles = []string{"roles/viewer"}
-	}
+	purpose := findPurpose(purposeKey)
+	roles := purpose.roles
 	sa := gcloud.ServiceAccountEmail(project, saID)
 	member := "serviceAccount:" + sa
 
@@ -361,5 +409,115 @@ func runIdentitySetup() error {
 	path, _ := config.Path()
 	fmt.Fprintf(out, "\nAdded identity %q to %s\n", idName, path)
 	fmt.Fprintf(out, "Verify with: gcp-tui identity show <env> --check\n")
+
+	installPosture(project, sa, idName)
 	return nil
+}
+
+// installPosture offers the two controls that bind things gcp-tui never sees.
+// Both are optional and each is asked separately: declining leaves the matching
+// `doctor` check failing, which is the honest outcome — a half-posture that
+// reported clean would be worse than no posture at all.
+//
+// Nothing here is fatal. The service account exists by this point, so a failure
+// is reported and the flow continues; re-running the individual command is
+// always possible.
+func installPosture(project, sa, idName string) {
+	offerDenyPolicy(project, sa, idName)
+	offerAgentHome(project, sa)
+}
+
+// offerDenyPolicy creates the deny policy from item 2 of the posture: the only
+// control that still holds after someone adds a role next month.
+func offerDenyPolicy(project, sa, idName string) {
+	doc, err := gcloud.DenyPolicyFile(sa, gcloud.ReadOnlyDeniedPermissions)
+	if err != nil {
+		fmt.Fprintf(out, "\ncould not render a deny policy: %v\n", err)
+		return
+	}
+
+	fmt.Fprintf(out, "\nA deny policy makes %s unable to escalate even if it is granted more roles later.\n", idName)
+	fmt.Fprintf(out, "It denies, on project %s:\n\n", project)
+	for _, perm := range gcloud.ReadOnlyDeniedPermissions {
+		fmt.Fprintf(out, "  %s\n", perm)
+	}
+	fmt.Fprintf(out, "\nThe policy document:\n\n%s\n\n", indent(string(doc), "  "))
+	fmt.Fprintf(out, "  gcloud iam policies create %s --attachment-point=%s --kind=denypolicies --policy-file=<the above>\n\n",
+		gcloud.DenyPolicyID(sa), gcloud.DenyPolicyAttachmentPoint(project))
+
+	create := true
+	if err := huh.NewForm(huh.NewGroup(
+		huh.NewConfirm().
+			Title("Create this deny policy?").
+			Description("A deny beats every allow, including roles/owner. Declining leaves\nthe `deny-policy-absent` finding in `gcp-tui doctor --deep`.").
+			Value(&create),
+	)).Run(); err != nil || !create {
+		return
+	}
+
+	if err := gcloud.CreateDenyPolicy(project, sa, gcloud.ReadOnlyDeniedPermissions); err != nil {
+		fmt.Fprintf(out, "\ncreating the deny policy failed: %v\n", err)
+		fmt.Fprintf(out, "  Deny policies need roles/iam.denyAdmin on the project.\n")
+		return
+	}
+	fmt.Fprintf(out, "\n✓ deny policy %s created (it can take a minute to take effect)\n", gcloud.DenyPolicyID(sa))
+}
+
+// offerAgentHome builds the separate gcloud home from item 3: a config
+// directory whose gcloud *and* ADC both impersonate, so a subprocess that never
+// touches gcp-tui — Terraform, a client library, an agent's raw shell — still
+// acts as the read-only account.
+func offerAgentHome(project, sa string) {
+	dir, err := gcloud.DefaultAgentConfigDir()
+	if err != nil {
+		return
+	}
+
+	fmt.Fprintf(out, "\nAn agent can be given its own gcloud home, so that everything it runs\nimpersonates %s — not just the commands that go through gcp-tui.\n", sa)
+
+	create := true
+	if err := huh.NewForm(huh.NewGroup(
+		huh.NewConfirm().
+			Title("Set up a separate gcloud home for agents?").
+			Description("Creates the directory, sets auth/impersonate_service_account in it, and runs\n`gcloud auth application-default login` there. The ADC login opens a browser.").
+			Value(&create),
+		huh.NewInput().Title("Directory").Value(&dir),
+	)).Run(); err != nil || !create {
+		return
+	}
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return
+	}
+
+	if err := gcloud.SetupAgentHome(dir, project, sa); err != nil {
+		fmt.Fprintf(out, "\nsetting up %s failed: %v\n", dir, err)
+		return
+	}
+	fmt.Fprintf(out, "\n✓ agent gcloud home ready at %s\n", dir)
+	printAgentEnv(dir, sa)
+}
+
+// printAgentEnv prints the settings block and, with it, what the block does not
+// do. The env var scopes credentials; it is not a boundary, and a tool that
+// implied otherwise would be selling the wrong guarantee.
+func printAgentEnv(dir, sa string) {
+	fmt.Fprintf(out, "\nPaste this into your Claude Code settings (~/.claude/settings.json):\n\n")
+	fmt.Fprintf(out, "  \"env\": {\n    \"%s\": \"%s\"\n  }\n\n", gcloud.CloudSDKConfigEnv, dir)
+	fmt.Fprintf(out, "What this does: every gcloud, Terraform and client-library call in that\n")
+	fmt.Fprintf(out, "environment acts as %s.\n\n", sa)
+	fmt.Fprintf(out, "What it does not do: %s still holds your own credential as the\n", dir)
+	fmt.Fprintf(out, "impersonation source, and a process that unsets %s is back to\n", gcloud.CloudSDKConfigEnv)
+	fmt.Fprintf(out, "your full access. The env var scopes credentials; it does not contain a\n")
+	fmt.Fprintf(out, "process. The deny policy is what still holds when it is unset, and full\n")
+	fmt.Fprintf(out, "containment is a container with no gcloud home in it at all.\n")
+}
+
+// indent prefixes every line, for showing a document inside prose.
+func indent(text, prefix string) string {
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	for i, line := range lines {
+		lines[i] = prefix + line
+	}
+	return strings.Join(lines, "\n")
 }
