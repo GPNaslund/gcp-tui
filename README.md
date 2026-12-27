@@ -45,6 +45,7 @@ gcp-tui down staging          # kill a stale listener on the environment's slot
 gcp-tui logs staging          # tail Cloud Logging for the environment's instance
 gcp-tui sql databases staging # list databases / users / describe the instance
 gcp-tui backups list staging  # list (and, gated, create) on-demand backups
+gcp-tui gcloud staging run services list   # any gcloud command, as the environment's role
 gcp-tui identity setup        # create a read-only service account to run as
 gcp-tui mcp                   # run the MCP server (stdio) for an agent to drive
 ```
@@ -71,6 +72,7 @@ Beyond the proxy-control basics (`up`/`down`/`conn`/`profile`/`secrets`), the CL
 - **`logs <env>`** — `gcloud logging read` scoped to the environment's Cloud SQL instance, bounded by default. Flags: `--since` (gcloud freshness, default `1h`), `--severity` (e.g. `ERROR`), `--grep`, `--limit` (default `50`).
 - **`sql databases|users|describe <env>`** — list databases, list users, or describe the instance (version, region, state, tier, availability, disk, backup config, IPs).
 - **`backups list <env>`** — list automated and on-demand backups. **`backups create <env>`** takes an on-demand backup (a gated write — see below). There is deliberately **no restore**.
+- **`gcloud <env> <args...>`** — any gcloud command, in the environment's project, as the environment's identity. **The role decides what it may do**: there is no prompt and no write gate on this route, also not for a protected environment. It refuses to run without an identity. Name another role with `gcp-tui --identity <name> gcloud ...`. `gcloud auth` and `gcloud config` act on your local login, not on GCP, so no role limits them.
 
 ## Agent-friendly
 
@@ -78,7 +80,7 @@ The CLI is built so a non-interactive caller (a script, CI, or an LLM agent) can
 
 - **`--json`** — every read command (`status`, `logs`, `sql …`, `backups list`) emits machine-readable JSON instead of the human table.
 - **`--dry-run`** — prints the exact `gcloud` command(s) that *would* run and exits without executing anything. Use it to see precisely what a command will do.
-- **Non-interactive write gate** — reads are always allowed. Non-prod writes (e.g. `backups create`, `secrets set`) need `--yes` when there's no interactive terminal. For `confirm = true` (prod) environments the write is **refused outright without an interactive TTY — and `--yes` never authorizes prod**. The only path to a prod write is a human typing the environment name at a real terminal, so an agent cannot mutate prod no matter what flags it passes.
+- **Non-interactive write gate** — reads are always allowed. Non-prod writes (e.g. `backups create`, `secrets set`) need `--yes` when there's no interactive terminal. For `confirm = true` (prod) environments the write is **refused outright without an interactive TTY — and `--yes` never authorizes prod**. For these commands the only path to a prod write is a human typing the environment name at a real terminal. `gcp-tui gcloud` is different: there the role is the only limit, so bind protected environments to a read-only one.
 
 These flags are also the foundation the MCP server is built on (below).
 
@@ -86,11 +88,13 @@ These flags are also the foundation the MCP server is built on (below).
 
 `gcp-tui mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio, exposing the same environment-scoped operations as typed tools so an agent can drive them directly — no shelling out, no parsing tables.
 
-It is **headless by construction, and that is the safety mechanism**: an MCP server speaks JSON-RPC over stdio, so it has no interactive terminal. The write gate therefore refuses *every* write to a `confirm = true` (prod) environment — the exact invariant the CLI enforces, now holding for free. An agent can read any environment but can never mutate prod.
+It is **headless by construction, and that is the safety mechanism**: an MCP server speaks JSON-RPC over stdio, so it has no interactive terminal. The write gate therefore refuses *every* write to a `confirm = true` (prod) environment — the exact invariant the CLI enforces, now holding for free. An agent can read any environment but can never mutate prod **through this server**.
+
+That boundary is the MCP server's, not the agent's. An agent with a Bash tool never goes through gcp-tui: it runs `gcloud` directly, as whatever your credentials say. What binds *that* path is the credential the agent runs with — see [Service-account impersonation](#service-account-impersonation) and the agent gcloud home `gcp-tui identity setup` offers to install.
 
 - **Reads** (always allowed): `status`, `list_environments`, `sql_databases`, `sql_users`, `sql_describe`, `logs`, `backups_list`, `secrets_list`, `connection_string`.
 - **Gated writes**: `backups_create`, `secrets_set`. A protected environment is refused outright; a non-prod write additionally requires `authorize: true` on the call (the MCP equivalent of `--yes`).
-- **No secret exfiltration by default**: `secrets_list` returns names only (no values), and `connection_string` omits the stored password unless you pass `include_password: true`.
+- **No secret exfiltration by default**: `secrets_list` returns names only (no values), and `connection_string` never contains a stored password. A password login is not limited by the environment's role; use a profile with `iam_auth = true`.
 - **Impersonated, not chosen**: each environment's identity is resolved from your config. `status` and `list_environments` report it (`identity`, `service_account`, `read_only`) so the agent knows what it's running as, but no tool takes an identity argument — it can't escalate by asking.
 
 Point an MCP client at it (for example, in a Claude Code / Claude Desktop config):
@@ -107,9 +111,15 @@ Point an MCP client at it (for example, in a Claude Code / Claude Desktop config
 
 Everything above is *this tool's* own gate. It only binds code paths gcp-tui
 wrote — which is fine for a human, and not enough to hand an agent. **Impersonation
-is the second wall, and the only one GCP itself enforces:** gcp-tui runs its `gcloud`
+is the second wall, and GCP enforces it rather than gcp-tui:** gcp-tui runs its `gcloud`
 calls (and the proxy) as a low-privilege service account instead of your own account,
 so a viewer-only identity *cannot* mutate anything, no matter what gets past the gate.
+
+Impersonation is still allow-side, and an allow-side posture degrades quietly: the roles
+are right the day they are granted, and one binding added next month widens them with
+nothing to notice. The **IAM deny policy** `identity setup` offers is the stronger claim —
+a deny beats every allow, including `roles/owner`, so it holds after the role list drifts.
+`gcp-tui doctor --deep` reports a read-only identity with no deny policy naming it.
 
 ```sh
 gcp-tui identity setup                # create the SA, grant it viewer roles, let you impersonate it
@@ -123,12 +133,32 @@ gcp-tui --identity= sql databases staging   # deliberately run as yourself
 > runbook for installing, authenticating, declaring environments, and creating the read-only
 > identity, plus the rules an agent should follow when driving the tool over MCP.
 
-`identity setup` is a guided flow: pick a project, name the account, choose the roles
-(`cloudsql.viewer` + `logging.viewer` + `secretmanager.viewer` by default, or the broader
-`roles/viewer`), then it **prints every gcloud command before running it** and asks you to
-type the project ID. It creates the service account, grants it the roles, grants your own
-account `roles/iam.serviceAccountTokenCreator` on it, verifies the impersonation works, and
-writes the `[[identity]]` block into your config.
+`identity setup` is a guided flow: pick a project, name the account, and say what the
+identity is *for* — Cloud SQL reads (`cloudsql.viewer` + `logging.viewer` +
+`secretmanager.viewer`), Terraform plan (`compute.viewer` + `storage.objectViewer` +
+`browser`), or the broader `roles/viewer`. One account cannot honestly be two of those, so
+it is a choice rather than a union. It then **prints every gcloud command before running
+it** and asks you to type the project ID, creates the service account, grants it the roles,
+grants your own account `roles/iam.serviceAccountTokenCreator` on it, verifies the
+impersonation works, and writes the `[[identity]]` block into your config.
+
+It then offers, as two separate confirmations, the parts of the posture that bind things
+gcp-tui never sees:
+
+- **an IAM deny policy** on the project, denying the escalations (`setIamPolicy` on the
+  service account and the project, `cloudsql.instances.update`/`delete`) regardless of what
+  roles the account is later granted;
+- **a separate gcloud home for agents** (`CLOUDSDK_CONFIG=~/.config/gcloud-agent`) whose
+  gcloud config *and* Application Default Credentials both impersonate the read-only
+  account — so Terraform, client libraries and an agent's raw shell act as it too, not just
+  the calls that go through gcp-tui. Setup prints the `env` block to paste into your Claude
+  Code settings.
+
+Declining either leaves the matching `gcp-tui doctor --deep` finding, rather than silently
+accepting half a posture. And the env var is a scope, not a cage: that directory still holds
+your own credential as the impersonation source, and a process that unsets the variable is
+back to your full access. The deny policy is what still holds when it is unset; full
+containment is a container with no gcloud home in it at all.
 
 **Which identity applies** — first rule that matches wins:
 
@@ -208,7 +238,7 @@ gcp-tui conn staging             # print the connection string
 gcp-tui conn staging app --copy  # copy a named profile to the clipboard
 ```
 
-The **password is stored in your OS keyring** (Secret Service / Keychain / Credential Manager), never in the config file — only the user, database, and sslmode are declared in TOML. For IAM-auth environments no password is stored; the proxy injects the token.
+The **password is stored in your OS keyring** (Secret Service / Keychain / Credential Manager), never in the config file — only the user, database, and sslmode are declared in TOML. For a `confirm = true` environment, `conn` leaves the password out unless it runs in an interactive terminal. For IAM-auth environments no password is stored; the proxy injects the token.
 
 The generated URL uses `sslmode=disable` because the local hop to the proxy is plaintext loopback (the proxy itself provides TLS to Cloud SQL); `sslmode=require` would fail against the proxy.
 
@@ -228,8 +258,9 @@ gcp-tui secrets diff staging prod     # compare which secret names exist in each
 
 - **Distinct loopback IP + port per environment.** The strongest layer — the address itself tells you the environment. On macOS, non-`127.0.0.1` loopback IPs need `sudo ifconfig lo0 alias 127.0.0.2 up` (Linux routes all of `127.0.0.0/8` by default).
 - **Typed confirmation** for any environment with `confirm = true`, before a tunnel starts or a write runs.
-- **Non-interactive write gate** — reads are unrestricted; non-prod writes need `--yes` off a TTY; prod writes are impossible without an interactive terminal, so automation can't reach production state.
-- **Service-account impersonation** — the one layer GCP enforces rather than gcp-tui. Calls run as a low-privilege service account, so a viewer-only identity can't mutate anything even if every check above were bypassed. Always shown, never chosen by the agent.
+- **Non-interactive write gate** — reads are unrestricted; non-prod writes need `--yes` off a TTY; prod writes need an interactive terminal. It does not apply to `gcp-tui gcloud`, where the role is the only limit.
+- **Service-account impersonation** — enforced by GCP rather than gcp-tui. Calls run as a low-privilege service account, so a viewer-only identity can't mutate anything even if every check above were bypassed. Always shown, never chosen by the agent.
+- **IAM deny policy** — the layer that survives drift. Roles can be widened by a later grant; a deny cannot be out-voted, not even by `roles/owner`. Offered by `identity setup`, audited by `doctor --deep`.
 - **Pre-flight slot check** — refuses to start if the reserved address:port already has a listener (stale proxy or a squatter).
 - **Single source of truth** — declared config, never filesystem guessing.
 

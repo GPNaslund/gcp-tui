@@ -16,8 +16,8 @@ There are two jobs here. Find which one you're doing before you start:
 gcp-tui launches the Cloud SQL Auth Proxy for several GCP environments and exposes read
 operations over them. Its reason for existing is safety: each environment binds a distinct
 loopback slot (`127.0.0.2:15433`, `127.0.0.3:15434`, …) so a connection string encodes which
-environment it points at, production writes require a human typing the environment name at a
-real terminal, and — the part that matters most to you — every `gcloud` call can run as an
+environment it points at, its own write commands need a human typing the environment name at a
+real terminal in production, and — the part that matters most to you — every `gcloud` call can run as an
 impersonated low-privilege service account instead of the user's own admin credentials.
 
 Everything it runs is echoed before it runs. `--dry-run` prints the exact `gcloud` command and
@@ -97,16 +97,37 @@ Interactive, and deliberately so — it creates IAM policy. It will:
 1. Ask which project.
 2. Ask for a service account id (default `gcp-tui-readonly`) and a short identity name
    (default `readonly`).
-3. Ask whether to grant only what gcp-tui needs — `roles/cloudsql.viewer` +
-   `roles/logging.viewer` + `roles/secretmanager.viewer` — or the broader `roles/viewer`.
-   **Recommend the tight set.** `roles/viewer` can read every resource in the project,
-   including data from services that have nothing to do with this tool.
+3. Ask what the identity is **for**, because different jobs need different reads and one
+   account cannot honestly be two of them:
+   - *Cloud SQL reads* — `roles/cloudsql.viewer` + `roles/logging.viewer` +
+     `roles/secretmanager.viewer`. This is what gcp-tui itself does. **Recommend this one.**
+   - *Terraform plan* — `roles/compute.viewer` + `roles/storage.objectViewer` +
+     `roles/browser`. `plan` works, `apply` fails.
+   - *`roles/viewer`* — reads every resource in the project, including data from services
+     that have nothing to do with this tool. Convenient, not tight.
 4. Print every `gcloud` command it is about to run, then require the **project ID typed back**
    before running any of them.
 5. Create the service account, grant it the roles, and grant the user's own account
    `roles/iam.serviceAccountTokenCreator` on it — that last binding is what makes impersonation
    possible at all, and is separate from what the service account can then do.
 6. Verify it works, and write the `[[identity]]` block into the config.
+7. Offer, as two separate confirmations:
+   - an **IAM deny policy** on the project denying `setIamPolicy` on the service account and
+     the project plus `cloudsql.instances.update`/`delete`. Roles can be widened by a later
+     grant; a deny cannot be out-voted, not even by `roles/owner`. **Recommend accepting it.**
+     It needs `roles/iam.denyAdmin` on the project.
+   - a **separate gcloud home for agents** at `~/.config/gcloud-agent`, whose gcloud config
+     *and* Application Default Credentials both impersonate the read-only account. Setup
+     prints the `"env": {"CLOUDSDK_CONFIG": "…"}` block to paste into Claude Code settings.
+     With it set, everything an agent runs — `gcloud`, Terraform, client libraries, not only
+     gcp-tui — acts as the read-only account.
+
+   Declining either leaves the matching finding in `gcp-tui doctor --deep`.
+
+   Be honest about the limit if you are the one explaining it: that directory still holds the
+   user's own credential as the impersonation source, and a process that unsets
+   `CLOUDSDK_CONFIG` is back to their full access. The env var scopes credentials, it does not
+   contain a process. The deny policy is what holds when it is unset.
 
 **The user has to run this themselves if you don't have an interactive terminal.** It refuses
 non-interactively by design. Don't try to reproduce it by issuing the `gcloud` commands
@@ -159,7 +180,8 @@ gcp-tui profile add staging     # prompts for user, database, password
 gcp-tui conn staging            # prints a ready-to-paste URL
 ```
 
-The **password goes to the OS keyring**, never the config file. The generated URL uses
+The **password goes to the OS keyring**, never the config file. For a protected environment `conn`
+leaves it out when there is no interactive terminal, so you will not get it. The generated URL uses
 `sslmode=disable` on purpose — the hop to the local proxy is plaintext loopback, and the proxy
 provides TLS onward to Cloud SQL. `sslmode=require` will fail against the proxy. Don't
 "fix" this.
@@ -211,18 +233,31 @@ A non-prod write with a writable identity still needs `authorize: true` on the c
 
 If a write is genuinely needed, **say so and stop.** The correct outcome is telling the user
 what needs running and letting them run it at their own terminal. Do not go looking for another
-path to the same effect — shelling out to `gcloud` directly, or to the `gcp-tui` binary, routes
-around the protection the user set up on purpose.
+path to the same effect — another identity, or `gcloud` directly, routes around the protection the
+user set up on purpose.
 
 ### You do not choose the identity
 
-Identity is resolved server-side from the user's config. No tool accepts it as an argument.
+Over MCP, identity is resolved server-side from the user's config. No tool accepts it as an argument.
 Report what you're running as; don't try to change it.
+
+### Anything the tools don't cover
+
+Use `gcp-tui gcloud <env> <args...>` in the shell, never plain `gcloud`: it runs as the
+environment's role, and the user can see that from the command.
+
+    gcp-tui gcloud prod run services list --format=json
+
+`--dry-run` goes before `gcloud`; after it, it is gcloud's own argument. Don't run `auth` or `config`
+this way: they act on the user's own login, which no role limits.
+
+The role decides what it may do, and nothing asks first. If it is denied, report that and stop.
+Pass `--identity` only when the user told you which one to use.
 
 ### Secrets
 
-`secrets_list` returns names only. `connection_string` omits the stored password unless you
-pass `include_password: true` — only do that if the user asked for something that needs it.
+`secrets_list` returns names only. `connection_string` never contains a stored
+password. To read a database, use a profile with `iam_auth = true`.
 Any value you pass to `secrets_set` travels through the conversation in plaintext, so it is the
 wrong tool for a value that must stay hidden from you; tell the user to set it themselves.
 
