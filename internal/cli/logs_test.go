@@ -31,10 +31,10 @@ func TestDatabaseID(t *testing.T) {
 		{
 			name: "instance field equals project:region:instance with hyphens",
 			env: config.Env{
-				Project:  "fluted-anthem-413815",
-				Instance: "fluted-anthem-413815:europe-north2:velora-staging",
+				Project:  "my-project-123456",
+				Instance: "my-project-123456:europe-north2:app-staging",
 			},
-			want: "fluted-anthem-413815:velora-staging",
+			want: "my-project-123456:app-staging",
 		},
 	}
 	for _, tc := range cases {

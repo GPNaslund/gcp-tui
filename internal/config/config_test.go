@@ -9,9 +9,9 @@ import (
 
 func TestConnString(t *testing.T) {
 	e := Env{Address: "127.0.0.2", Port: 15433}
-	p := Profile{User: "app", DBName: "velora"}
+	p := Profile{User: "app", DBName: "appdb"}
 	got := e.ConnString(p, "s3cr3t")
-	want := "postgresql://app:s3cr3t@127.0.0.2:15433/velora?sslmode=disable"
+	want := "postgresql://app:s3cr3t@127.0.0.2:15433/appdb?sslmode=disable"
 	if got != want {
 		t.Fatalf("got %q want %q", got, want)
 	}
@@ -35,7 +35,7 @@ func TestConnStringEscapesPassword(t *testing.T) {
 
 func TestConnStringIAMNoPassword(t *testing.T) {
 	e := Env{Address: "127.0.0.2", Port: 15433}
-	p := Profile{User: "gustav.naslund@velora.se", DBName: "db"}
+	p := Profile{User: "jane.doe@example.com", DBName: "db"}
 	u, err := url.Parse(e.ConnString(p, ""))
 	if err != nil {
 		t.Fatal(err)
@@ -43,28 +43,28 @@ func TestConnStringIAMNoPassword(t *testing.T) {
 	if _, hasPw := u.User.Password(); hasPw {
 		t.Fatal("expected no password for IAM connection string")
 	}
-	if u.User.Username() != "gustav.naslund@velora.se" {
+	if u.User.Username() != "jane.doe@example.com" {
 		t.Fatalf("username round-trip: got %q", u.User.Username())
 	}
 }
 
 func TestInstanceNameAndDatabaseID(t *testing.T) {
-	e := Env{Project: "fluted-anthem-413815", Instance: "fluted-anthem-413815:europe-north2:velora-staging"}
-	if got := e.InstanceName(); got != "velora-staging" {
-		t.Fatalf("InstanceName: got %q want %q", got, "velora-staging")
+	e := Env{Project: "my-project-123456", Instance: "my-project-123456:europe-north2:app-staging"}
+	if got := e.InstanceName(); got != "app-staging" {
+		t.Fatalf("InstanceName: got %q want %q", got, "app-staging")
 	}
-	if got := e.DatabaseID(); got != "fluted-anthem-413815:velora-staging" {
-		t.Fatalf("DatabaseID: got %q want %q", got, "fluted-anthem-413815:velora-staging")
+	if got := e.DatabaseID(); got != "my-project-123456:app-staging" {
+		t.Fatalf("DatabaseID: got %q want %q", got, "my-project-123456:app-staging")
 	}
 }
 
 func TestInstanceNameColonless(t *testing.T) {
-	e := Env{Project: "p", Instance: "velora-staging"}
-	if got := e.InstanceName(); got != "velora-staging" {
-		t.Fatalf("InstanceName colonless: got %q want %q", got, "velora-staging")
+	e := Env{Project: "p", Instance: "app-staging"}
+	if got := e.InstanceName(); got != "app-staging" {
+		t.Fatalf("InstanceName colonless: got %q want %q", got, "app-staging")
 	}
-	if got := e.DatabaseID(); got != "p:velora-staging" {
-		t.Fatalf("DatabaseID colonless: got %q want %q", got, "p:velora-staging")
+	if got := e.DatabaseID(); got != "p:app-staging" {
+		t.Fatalf("DatabaseID colonless: got %q want %q", got, "p:app-staging")
 	}
 }
 
@@ -119,8 +119,8 @@ func TestMultipleProfilesPerEnvRoundTrip(t *testing.T) {
 	in := &Config{Envs: []Env{{
 		Name: "staging", Project: "p", Instance: "p:r:i", Address: "127.0.0.2", Port: 15433,
 		Profiles: []Profile{
-			{Name: "app", User: "app_user", DBName: "velora", SSLMode: "disable"},
-			{Name: "ro", User: "readonly", DBName: "velora", SSLMode: "disable"},
+			{Name: "app", User: "app_user", DBName: "appdb", SSLMode: "disable"},
+			{Name: "ro", User: "readonly", DBName: "appdb", SSLMode: "disable"},
 		},
 	}}}
 	if err := in.Save(); err != nil {
