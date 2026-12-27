@@ -6,8 +6,10 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/zalando/go-keyring"
 
 	"github.com/gpnaslund/gcp-tui/internal/config"
+	"github.com/gpnaslund/gcp-tui/internal/secret"
 )
 
 // writeConfigFixture points config.Load at a temp XDG dir holding one protected
@@ -228,5 +230,29 @@ func TestReadOnlyIdentityDoesNotBlockReads(t *testing.T) {
 	// but it must not be the gate refusing.
 	if res.IsError && strings.Contains(resultText(res), "read-only") {
 		t.Fatalf("a read-only identity must not block a read: %s", resultText(res))
+	}
+}
+
+// A password login is not limited by the environment's role, so no argument may
+// hand one to an agent.
+func TestConnectionStringNeverCarriesThePassword(t *testing.T) {
+	keyring.MockInit()
+	writeConfigFixture(t)
+	if err := secret.Set("prod", "app", "s3cret-value"); err != nil {
+		t.Fatal(err)
+	}
+	session := connectTestClient(t)
+	for _, args := range []map[string]any{
+		{"env": "prod"},
+		{"env": "prod", "include_password": true},
+	} {
+		res, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "connection_string", Arguments: args})
+		if err == nil && strings.Contains(resultText(res), "s3cret-value") {
+			t.Errorf("%v returned the stored password", args)
+		}
+	}
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "connection_string", Arguments: map[string]any{"env": "prod"}})
+	if err != nil || res.IsError || !strings.Contains(resultText(res), "127.0.0.3:15434/db") {
+		t.Fatalf("the string itself should still work: %v %v", err, res)
 	}
 }

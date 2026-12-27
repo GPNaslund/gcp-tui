@@ -11,12 +11,17 @@ import (
 	"github.com/gpnaslund/gcp-tui/internal/secret"
 )
 
+// copyText puts text on the clipboard. Tests replace it.
+var copyText = clipboard.WriteAll
+
 func connCmd() *cobra.Command {
 	var doCopy bool
 	cmd := &cobra.Command{
 		Use:   "conn <env> [profile]",
 		Short: "Print a ready-to-use connection string for an environment profile",
-		Args:  cobra.RangeArgs(1, 2),
+		Long: "Prints the connection string with the stored password. For a protected\n" +
+			"environment the password is left out unless this runs in an interactive terminal.",
+		Args: cobra.RangeArgs(1, 2),
 		RunE: func(_ *cobra.Command, args []string) error {
 			profName := ""
 			if len(args) == 2 {
@@ -45,7 +50,11 @@ func printConn(envName, profName string, doCopy bool) error {
 	}
 
 	password := ""
-	if !env.IAMAuth {
+	// A password login is not limited by the environment's role, so a script or an
+	// agent does not get a protected one.
+	if env.Confirm && !env.IAMAuth && !stdinIsTTY() {
+		fmt.Fprintf(bannerOut, "password left out: %s is protected and this is not an interactive terminal\n", printable(envName))
+	} else if !env.IAMAuth {
 		pw, err := secret.Get(envName, prof.Name)
 		if err != nil {
 			return fmt.Errorf("no stored password for %s/%s (%w); re-add it with `gcp-tui profile add %s`", envName, prof.Name, err, envName)
@@ -55,13 +64,13 @@ func printConn(envName, profName string, doCopy bool) error {
 
 	s := env.ConnString(*prof, password)
 	if doCopy {
-		if err := clipboard.WriteAll(s); err != nil {
+		if err := copyText(s); err != nil {
 			return fmt.Errorf("could not copy to clipboard (install wl-clipboard or xclip): %w", err)
 		}
-		fmt.Printf("Connection string for %s/%s copied to clipboard.\n", envName, prof.Name)
+		fmt.Fprintf(out, "Connection string for %s/%s copied to clipboard.\n", envName, prof.Name)
 		return nil
 	}
-	fmt.Println(s)
+	fmt.Fprintln(out, s)
 	return nil
 }
 

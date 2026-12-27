@@ -10,7 +10,6 @@ import (
 	"github.com/gpnaslund/gcp-tui/internal/doctor"
 	"github.com/gpnaslund/gcp-tui/internal/gcloud"
 	"github.com/gpnaslund/gcp-tui/internal/identity"
-	"github.com/gpnaslund/gcp-tui/internal/secret"
 	"github.com/gpnaslund/gcp-tui/internal/secretmanager"
 )
 
@@ -39,7 +38,7 @@ func registerTools(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{Name: "secrets_list", Annotations: readOnly,
 		Description: "List Secret Manager secret names in an environment's project. Values are never returned."}, handleSecretsList)
 	mcp.AddTool(s, &mcp.Tool{Name: "connection_string", Annotations: readOnly,
-		Description: "Build a Postgres connection string for an environment profile. The password is omitted unless include_password=true."}, handleConnectionString)
+		Description: "Build a Postgres connection string for an environment profile. It never contains the password: use an iam_auth profile, whose login is the environment's identity."}, handleConnectionString)
 
 	mcp.AddTool(s, &mcp.Tool{Name: "backups_create", Annotations: additive,
 		Description: "Take an on-demand backup of an environment's Cloud SQL instance. Gated: protected environments are refused; non-prod requires authorize=true."}, handleBackupsCreate)
@@ -267,14 +266,12 @@ func handleSecretsList(_ context.Context, _ *mcp.CallToolRequest, in envInput) (
 }
 
 type connInput struct {
-	Env             string `json:"env" jsonschema:"the configured environment name"`
-	Profile         string `json:"profile,omitempty" jsonschema:"profile name; optional when the environment has exactly one"`
-	IncludePassword bool   `json:"include_password,omitempty" jsonschema:"embed the stored password in the URL; default false so the password is not exposed to the agent. Ignored for IAM-auth environments, which have no stored password"`
+	Env     string `json:"env" jsonschema:"the configured environment name"`
+	Profile string `json:"profile,omitempty" jsonschema:"profile name; optional when the environment has exactly one"`
 }
 
 type connOutput struct {
 	ConnectionString string `json:"connection_string"`
-	HasPassword      bool   `json:"has_password"`
 }
 
 func handleConnectionString(_ context.Context, _ *mcp.CallToolRequest, in connInput) (*mcp.CallToolResult, connOutput, error) {
@@ -287,18 +284,7 @@ func handleConnectionString(_ context.Context, _ *mcp.CallToolRequest, in connIn
 	if err != nil {
 		return nil, connOutput{}, err
 	}
-	password := ""
-	if in.IncludePassword && !env.IAMAuth {
-		pw, gerr := secret.Get(env.Name, prof.Name)
-		if gerr != nil {
-			return nil, connOutput{}, fmt.Errorf("no stored password for %s/%s: %w", env.Name, prof.Name, gerr)
-		}
-		password = pw
-	}
-	return nil, connOutput{
-		ConnectionString: env.ConnString(*prof, password),
-		HasPassword:      password != "",
-	}, nil
+	return nil, connOutput{ConnectionString: env.ConnString(*prof, "")}, nil
 }
 
 type backupsCreateInput struct {
