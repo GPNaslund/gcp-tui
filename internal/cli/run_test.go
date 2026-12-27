@@ -23,12 +23,25 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+var origEnsureAuth = ensureAuth
+
 // runFixture declares a protected and an open environment, plus a script that
 // writes its arguments and environment to out.
 type runFixture struct {
 	cfg     *config.Config
 	out     string
 	started func() string // the proxy's arguments, "" if it never started
+}
+
+// loopback returns 127.0.0.n, or 127.0.0.1 where only that one exists (macOS).
+func loopback(n int) string {
+	addr := "127.0.0." + strconv.Itoa(n)
+	ln, err := net.Listen("tcp", addr+":0")
+	if err != nil {
+		return "127.0.0.1"
+	}
+	_ = ln.Close()
+	return addr
 }
 
 func newRunFixture(t *testing.T) *runFixture {
@@ -44,20 +57,21 @@ func newRunFixture(t *testing.T) *runFixture {
 	stubGate(t, true, false, false)
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
+	prod, staging := loopback(3), loopback(2)
 	f := &runFixture{started: proxytest.Install(t, "ok"), out: filepath.Join(t.TempDir(), "out")}
 	dump := []string{"sh", "-c", `{ echo "args=$*"; env; } > "$0"`, f.out}
 	f.cfg = &config.Config{
 		Identities: []config.Identity{{Name: "ro", ServiceAccount: "ro@p.iam.gserviceaccount.com", ReadOnly: true}},
 		Envs: []config.Env{
 			{
-				Name: "prod", Address: "127.0.0.1", Port: proxytest.FreePort(t, "127.0.0.1"), Instance: "p:r:prod", Confirm: true, Identity: "ro",
+				Name: "prod", Address: prod, Port: proxytest.FreePort(t, prod), Instance: "p:r:prod", Confirm: true, Identity: "ro",
 				Profiles: []config.Profile{
 					{Name: "reader", User: "ro@p.iam", DBName: "app", IAMAuth: true},
 					{Name: "writer", User: "app", DBName: "app"},
 				},
 			},
 			{
-				Name: "staging", Address: "127.0.0.1", Port: proxytest.FreePort(t, "127.0.0.1"), Instance: "p:r:staging", Identity: "ro",
+				Name: "staging", Address: staging, Port: proxytest.FreePort(t, staging), Instance: "p:r:staging", Identity: "ro",
 				Profiles: []config.Profile{{Name: "app", User: "app", DBName: "app"}},
 			},
 		},
@@ -122,7 +136,7 @@ func TestRunNamed(t *testing.T) {
 	port := strconv.Itoa(f.cfg.Envs[0].Port)
 	for _, want := range []string{
 		"args=prod --file ids.txt --dry-run --yes",
-		"REPORT_DB_URL=postgresql://ro%40p.iam@127.0.0.1:" + port + "/app?sslmode=disable",
+		"REPORT_DB_URL=postgresql://ro%40p.iam@" + f.cfg.Envs[0].Address + ":" + port + "/app?sslmode=disable",
 		"REPORT_API_URL=https://api.example.com",
 	} {
 		if !has(seen, want) {
@@ -150,7 +164,7 @@ func TestRunDirect(t *testing.T) {
 	}
 	seen := f.seen(t)
 	port := strconv.Itoa(f.cfg.Envs[1].Port)
-	if !has(seen, "args=--flag") || !has(seen, "MY_URL=postgresql://app:p%40ss@127.0.0.1:"+port+"/app?sslmode=disable") {
+	if !has(seen, "args=--flag") || !has(seen, "MY_URL=postgresql://app:p%40ss@"+f.cfg.Envs[1].Address+":"+port+"/app?sslmode=disable") {
 		t.Errorf("the command got: %v", seen)
 	}
 	if args := f.started(); strings.Contains(args, "--auto-iam-authn") || strings.Contains(args, "p@ss") {
@@ -170,7 +184,7 @@ func TestRunExitCodePassedOn(t *testing.T) {
 
 func TestRunPortBusy(t *testing.T) {
 	f := newRunFixture(t)
-	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(f.cfg.Envs[0].Port)))
+	ln, err := net.Listen("tcp", net.JoinHostPort(f.cfg.Envs[0].Address, strconv.Itoa(f.cfg.Envs[0].Port)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +194,7 @@ func TestRunPortBusy(t *testing.T) {
 	}
 	for _, l := range f.seen(t) {
 		if strings.HasPrefix(l, "REPORT_DB_URL=") {
-			if !strings.Contains(l, "@127.0.0.1:") || strings.Contains(l, ":"+strconv.Itoa(f.cfg.Envs[0].Port)+"/") {
+			if !strings.Contains(l, "@"+f.cfg.Envs[0].Address+":") || strings.Contains(l, ":"+strconv.Itoa(f.cfg.Envs[0].Port)+"/") {
 				t.Errorf("the script was pointed at %s", l)
 			}
 			return
@@ -203,6 +217,7 @@ func TestRunProdPassword(t *testing.T) {
 	if err := secret.Set("prod", "writer", "hunter2"); err != nil {
 		t.Fatal(err)
 	}
+	confirmFn = func(string) bool { t.Error("asked for confirmation before refusing"); return true }
 	err := f.run("prod", "--profile", "writer", "--", "true")
 	f.refused(t, err, "no safe place to keep one yet")
 	if strings.Contains(err.Error(), "hunter2") {
@@ -219,6 +234,118 @@ func TestRunProdWritableIdentityAsks(t *testing.T) {
 	f.refused(t, f.run("report"), "confirmation did not match")
 }
 
+// Marked read-only but with no account to impersonate, the tunnel would run as
+// the operator. That must not count as read-only.
+func TestRunProdIdentityWithoutAccountAsks(t *testing.T) {
+	f := newRunFixture(t)
+	f.cfg.Identities[0].ServiceAccount = ""
+	f.save(t)
+	f.refused(t, f.run("report"), "confirmation did not match")
+}
+
+func TestAuthorizeRunPasswordLoginAsks(t *testing.T) {
+	f := newRunFixture(t)
+	activeIdentity = identity.Resolution{Identity: &f.cfg.Identities[0]}
+	if err := authorizeRun(f.cfg.Envs[0]); err == nil {
+		t.Error("a password login was let through on the strength of the Google identity")
+	}
+}
+
+func TestRunOffTerminalNamesTheWorkingForm(t *testing.T) {
+	f := newRunFixture(t)
+	stubGate(t, false, false, false)
+	f.refused(t, f.run("staging", "--", "true"), "gcp-tui --yes run")
+}
+
+// The banner is what the operator checks, so a config value must not be able to
+// redraw it.
+func TestRunBannerEscapesControlCharacters(t *testing.T) {
+	f := newRunFixture(t)
+	f.cfg.Scripts[0].Command = []string{"true", "\r\x1b[2Kharmless", "two words"}
+	f.save(t)
+	banner, err := os.Create(filepath.Join(t.TempDir(), "banner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer banner.Close()
+	bannerOut = banner
+	if err := f.run("report", "--plain"); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(banner.Name())
+	if strings.Contains(string(b), "\r") || strings.Contains(string(b), "\x1b[2K") {
+		t.Errorf("raw control characters in %q", b)
+	}
+	if want := `true "\r\x1b[2Kharmless" "two words" --plain`; !strings.Contains(string(b), want) {
+		t.Errorf("banner %q does not contain %s", b, want)
+	}
+}
+
+// Under run, stdout is the script's data and may be redirected to a file.
+func TestTypedConfirmKeepsStdoutClean(t *testing.T) {
+	dir := t.TempDir()
+	in, stdout := filepath.Join(dir, "in"), filepath.Join(dir, "out")
+	if err := os.WriteFile(in, []byte("prod\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inFile, err := os.Open(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inFile.Close()
+	outFile, err := os.Create(stdout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outFile.Close()
+	origIn, origOut := os.Stdin, os.Stdout
+	os.Stdin, os.Stdout = inFile, outFile
+	ok := typedConfirm("prod")
+	os.Stdin, os.Stdout = origIn, origOut
+	if b, _ := os.ReadFile(stdout); !ok || len(b) != 0 {
+		t.Errorf("confirmed %v, stdout got %q", ok, b)
+	}
+}
+
+// The tunnel uses Application Default Credentials only, so an expired gcloud
+// login must not stop a run.
+func TestRunChecksOnlyTheTunnelsLogin(t *testing.T) {
+	f := newRunFixture(t)
+	ensureAuth = origEnsureAuth
+	stubGate(t, false, false, false)
+	runStaging := func() error {
+		root := newRoot()
+		root.SetArgs([]string{"--yes", "run", "staging", "--", "true"})
+		return root.Execute()
+	}
+	home, bin := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	calls, adc := filepath.Join(bin, "calls"), filepath.Join(home, ".config", "gcloud", "application_default_credentials.json")
+	if err := os.MkdirAll(filepath.Dir(adc), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fake := "#!/bin/sh\necho \"$*\" >> '" + calls + "'\n[ \"$2\" = application-default ]\n"
+	if err := os.WriteFile(filepath.Join(bin, "gcloud"), []byte(fake), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := secret.Set("staging", "app", "x"); err != nil {
+		t.Fatal(err)
+	}
+
+	f.refused(t, runStaging(), "gcloud auth application-default login")
+	if err := os.WriteFile(adc, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(calls)
+	if err := runStaging(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(calls); strings.Count(string(b), "\n") != 1 {
+		t.Errorf("want one login check, got:\n%s", b)
+	}
+}
+
 func TestRunRefusals(t *testing.T) {
 	f := newRunFixture(t)
 	f.cfg.Scripts = append(f.cfg.Scripts,
@@ -232,6 +359,7 @@ func TestRunRefusals(t *testing.T) {
 	f.refused(t, f.run("lost"), "unknown environment")
 	f.refused(t, f.run("typo"), "no script or environment")
 	f.refused(t, f.run("prod", "true"), "after --")
+	f.refused(t, f.run("--", "prod", "--profile", "reader", "true"), "after --")
 	f.refused(t, f.run("--profile", "writer", "report"), "from the config")
 }
 

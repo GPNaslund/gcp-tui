@@ -69,7 +69,8 @@ func Run(env config.Env, argv, vars []string) (int, error) {
 			return code, err
 		case s := <-sigs:
 			// Ctrl-C and a closed terminal reach the command directly, as part of
-			// the same process group. Only a targeted SIGTERM needs passing on.
+			// the same process group. Passing them on too would interrupt it twice, so
+			// only SIGTERM, which is normally sent to one process, is passed on.
 			if s == syscall.SIGTERM {
 				_ = cmd.Process.Signal(s)
 			}

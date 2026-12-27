@@ -21,9 +21,9 @@ var confirmRun = func(cmdline string) bool {
 }
 
 // typedConfirm requires the operator to type the env name before a protected
-// tunnel starts.
+// tunnel starts. It asks on stderr, because stdout may be redirected data.
 func typedConfirm(name string) bool {
-	fmt.Printf("PROTECTED environment. Type %q to continue: ", name)
+	fmt.Fprintf(os.Stderr, "PROTECTED environment. Type %q to continue: ", name)
 	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	return strings.TrimSpace(line) == name
 }

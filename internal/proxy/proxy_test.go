@@ -153,6 +153,22 @@ func TestFreeSlot(t *testing.T) {
 	}
 }
 
+func TestFreeSlotNeverBorrowsAReservedPort(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	e := config.Env{Name: "prod", Address: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port}
+	var all []config.Env
+	for port := 1; port <= 65535; port++ {
+		all = append(all, config.Env{Address: e.Address, Port: port})
+	}
+	if got, err := FreeSlot(e, all); err == nil {
+		t.Errorf("every port is reserved, yet it gave %d", got.Port)
+	}
+}
+
 func TestReservedIsPerAddress(t *testing.T) {
 	envs := []config.Env{{Address: "127.0.0.2", Port: 42042}}
 	if !reserved("127.0.0.2", 42042, envs) {

@@ -44,17 +44,18 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// script waits for a signal, then records whether the tunnel still works while
-// it cleans up.
+// script waits for a signal, then records how many it got and whether the tunnel
+// still works while it cleans up.
 func script() {
-	sig := make(chan os.Signal, 1)
+	sig := make(chan os.Signal, 4)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	out := os.Getenv("TEST_OUT")
 	_ = os.WriteFile(out, []byte("ready"), 0o600)
 	s := <-sig
 	time.Sleep(300 * time.Millisecond)
+	count := 1 + len(sig)
 	port, _ := strconv.Atoi(os.Getenv("TEST_PORT"))
-	_ = os.WriteFile(out, fmt.Appendf(nil, "%s tunnel=%v", s, proxytest.Listening(addr, port)), 0o600)
+	_ = os.WriteFile(out, fmt.Appendf(nil, "%s x%d tunnel=%v", s, count, proxytest.Listening(addr, port)), 0o600)
 	os.Exit(7)
 }
 
@@ -169,7 +170,7 @@ func TestRunSignals(t *testing.T) {
 			if got := cmd.ProcessState.ExitCode(); got != 7 {
 				t.Errorf("exit code %d, want the script's 7", got)
 			}
-			if got, want := read(out), name+" tunnel=true"; got != want {
+			if got, want := read(out), name+" x1 tunnel=true"; got != want {
 				t.Errorf("during cleanup: %q, want %q", got, want)
 			}
 			if proxytest.Listening(addr, port) {
