@@ -19,17 +19,17 @@ func testModel() Model {
 	cfg := &config.Config{Envs: []config.Env{
 		{
 			Name: "staging", Address: "127.0.0.2", Port: 15433,
-			Instance: "fluted-anthem-413815:europe-north2:velora-staging",
-			Profiles: []config.Profile{{Name: "app", User: "app_user", DBName: "velora"}},
+			Instance: "my-project-123456:europe-north2:app-staging",
+			Profiles: []config.Profile{{Name: "app", User: "app_user", DBName: "appdb"}},
 		},
 		{
 			Name: "prod", Address: "127.0.0.3", Port: 15434, Confirm: true,
-			Instance: "velora-data:europe-north2:velora-production",
+			Instance: "my-project-789012:europe-north2:app-production",
 		},
 	}}
 	return New(cfg, doctor.Result{
 		GcloudInstalled: true, ProxyInstalled: true, HasADC: true, ADCValid: true,
-		HasAccount: true, ActiveAccount: "me@velora.se",
+		HasAccount: true, ActiveAccount: "me@example.com",
 	})
 }
 
@@ -143,12 +143,12 @@ func TestDOpensPanelLoadingWithAsyncCmd(t *testing.T) {
 
 func TestDPanelDataMsgFillsViewport(t *testing.T) {
 	m, _ := pressD(sized(testModel()))
-	out, _ := m.Update(panelDataMsg{title: "databases: staging", content: "velora"})
+	out, _ := m.Update(panelDataMsg{title: "databases: staging", content: "appdb"})
 	m = out.(Model)
 	if m.panel.loading {
 		t.Fatal("panelDataMsg must clear loading")
 	}
-	if !strings.Contains(m.View(), "velora") {
+	if !strings.Contains(m.View(), "appdb") {
 		t.Fatal("databases panel content not rendered in view")
 	}
 }

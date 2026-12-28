@@ -6,11 +6,11 @@ import (
 )
 
 const describeFixture = `{
-	"name": "velora-staging",
+	"name": "app-staging",
 	"databaseVersion": "POSTGRES_15",
 	"region": "us-central1",
 	"state": "RUNNABLE",
-	"connectionName": "my-project:us-central1:velora-staging",
+	"connectionName": "my-project:us-central1:app-staging",
 	"settings": {
 		"tier": "db-custom-2-7680",
 		"availabilityType": "REGIONAL",
@@ -39,11 +39,11 @@ func TestFlattenInstance(t *testing.T) {
 		}
 	}
 
-	check("Name", d.Name, "velora-staging")
+	check("Name", d.Name, "app-staging")
 	check("DatabaseVersion", d.DatabaseVersion, "POSTGRES_15")
 	check("Region", d.Region, "us-central1")
 	check("State", d.State, "RUNNABLE")
-	check("ConnectionName", d.ConnectionName, "my-project:us-central1:velora-staging")
+	check("ConnectionName", d.ConnectionName, "my-project:us-central1:app-staging")
 	check("Tier", d.Tier, "db-custom-2-7680")
 	check("AvailabilityType", d.AvailabilityType, "REGIONAL")
 	check("DiskSizeGb", d.DiskSizeGb, "100")

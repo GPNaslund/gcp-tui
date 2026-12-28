@@ -4,12 +4,22 @@ package cli
 import (
 	"errors"
 
-	"github.com/gpnaslund/gcp-tui/internal/run"
 	"github.com/spf13/cobra"
+
+	"github.com/gpnaslund/gcp-tui/internal/identity"
+	"github.com/gpnaslund/gcp-tui/internal/run"
 )
 
 // Execute runs the root command.
 func Execute() error {
+	err := newRoot().Execute()
+	if errors.Is(err, run.ErrDryRun) {
+		return nil
+	}
+	return err
+}
+
+func newRoot() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "gcp-tui",
 		Short: "Safe, transparent Cloud SQL Auth Proxy launcher for multiple GCP environments",
@@ -29,10 +39,12 @@ func Execute() error {
 	root.PersistentFlags().BoolVar(&flagJSON, "json", false, "machine-readable JSON output")
 	root.PersistentFlags().BoolVar(&flagDryRun, "dry-run", false, "print the gcloud commands that would run, run nothing")
 	root.PersistentFlags().BoolVar(&flagYes, "yes", false, "assume yes for non-prod write confirmations")
-	root.AddCommand(initCmd(), doctorCmd(), upCmd(), downCmd(), listCmd(), profileCmd(), connCmd(), secretsCmd(), statusCmd(), logsCmd(), sqlCmd(), backupsCmd(), mcpCmd())
-	err := root.Execute()
-	if errors.Is(err, run.ErrDryRun) {
-		return nil
-	}
-	return err
+	root.PersistentFlags().StringVar(&flagIdentity, "identity", identity.Unset,
+		"service-account identity to impersonate (name from config); pass --identity= to use your own credentials")
+	// The "unset" sentinel is an internal marker, not a value anyone can type;
+	// showing it as the default in --help would be noise at best and misleading
+	// at worst. Blanking DefValue suppresses the "(default ...)" annotation.
+	root.PersistentFlags().Lookup("identity").DefValue = ""
+	root.AddCommand(initCmd(), doctorCmd(), upCmd(), downCmd(), listCmd(), profileCmd(), connCmd(), secretsCmd(), statusCmd(), logsCmd(), sqlCmd(), backupsCmd(), mcpCmd(), identityCmd(), runCmd(), gcloudCmd())
+	return root
 }

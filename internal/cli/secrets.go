@@ -48,6 +48,9 @@ func runSet(envName, name string) error {
 	if !ok {
 		return fmt.Errorf("no environment %q; run `gcp-tui list`", envName)
 	}
+	if err := applyIdentity(cfg, env); err != nil {
+		return err
+	}
 
 	if _, err := doctor.Ensure(true); err != nil {
 		return err
@@ -128,12 +131,21 @@ func runDiff(envAName, envBName string) error {
 		return err
 	}
 
-	aSecrets, err := secretmanager.List(envA.Project)
-	if err != nil {
+	// diff spans two environments, which may bind different identities and live
+	// in different projects. Each side is read through its own environment's
+	// credential: one credential for both would need access to both projects,
+	// which is exactly what per-environment identities are there to avoid.
+	var aSecrets, bSecrets []secretmanager.Secret
+	if err := withEnvIdentity(cfg, envA, func() (err error) {
+		aSecrets, err = secretmanager.List(envA.Project)
+		return err
+	}); err != nil {
 		return err
 	}
-	bSecrets, err := secretmanager.List(envB.Project)
-	if err != nil {
+	if err := withEnvIdentity(cfg, envB, func() (err error) {
+		bSecrets, err = secretmanager.List(envB.Project)
+		return err
+	}); err != nil {
 		return err
 	}
 
@@ -226,6 +238,9 @@ func runPull(envName, out string, force bool) error {
 	env, ok := cfg.Find(envName)
 	if !ok {
 		return fmt.Errorf("no environment %q; run `gcp-tui list`", envName)
+	}
+	if err := applyIdentity(cfg, env); err != nil {
+		return err
 	}
 
 	if _, err := doctor.Ensure(true); err != nil {

@@ -173,7 +173,7 @@ func configureEnv(e *config.Env) error {
 }
 
 // defaultName proposes the trailing segment of the instance name (e.g.
-// "velora-staging" -> "staging").
+// "app-staging" -> "staging").
 func defaultName(instanceName string) string {
 	if i := strings.LastIndex(instanceName, "-"); i >= 0 && i < len(instanceName)-1 {
 		return instanceName[i+1:]

@@ -36,6 +36,9 @@ func sqlDatabasesCmd() *cobra.Command {
 			if !ok {
 				return fmt.Errorf("environment %q not found", args[0])
 			}
+			if err := applyIdentity(cfg, env); err != nil {
+				return err
+			}
 			instance := lastColonSegment(env.Instance)
 			dbs, err := gcloud.ListDatabases(env.Project, instance)
 			if err != nil {
@@ -71,6 +74,9 @@ func sqlUsersCmd() *cobra.Command {
 			if !ok {
 				return fmt.Errorf("environment %q not found", args[0])
 			}
+			if err := applyIdentity(cfg, env); err != nil {
+				return err
+			}
 			instance := lastColonSegment(env.Instance)
 			users, err := gcloud.ListUsers(env.Project, instance)
 			if err != nil {
@@ -105,6 +111,9 @@ func sqlDescribeCmd() *cobra.Command {
 			env, ok := cfg.Find(args[0])
 			if !ok {
 				return fmt.Errorf("environment %q not found", args[0])
+			}
+			if err := applyIdentity(cfg, env); err != nil {
+				return err
 			}
 			instance := lastColonSegment(env.Instance)
 			detail, err := gcloud.DescribeInstance(env.Project, instance)

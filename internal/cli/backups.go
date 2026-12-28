@@ -35,6 +35,9 @@ func backupsListCmd() *cobra.Command {
 			if !ok {
 				return fmt.Errorf("environment %q not found", args[0])
 			}
+			if err := applyIdentity(cfg, env); err != nil {
+				return err
+			}
 			instance := lastColonSegment(env.Instance)
 			backups, err := gcloud.ListBackups(env.Project, instance)
 			if err != nil {
@@ -69,6 +72,9 @@ func backupsCreateCmd() *cobra.Command {
 			env, ok := cfg.Find(args[0])
 			if !ok {
 				return fmt.Errorf("environment %q not found", args[0])
+			}
+			if err := applyIdentity(cfg, env); err != nil {
+				return err
 			}
 			instance := lastColonSegment(env.Instance)
 

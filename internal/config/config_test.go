@@ -2,14 +2,16 @@ package config
 
 import (
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
 func TestConnString(t *testing.T) {
 	e := Env{Address: "127.0.0.2", Port: 15433}
-	p := Profile{User: "app", DBName: "velora"}
+	p := Profile{User: "app", DBName: "appdb"}
 	got := e.ConnString(p, "s3cr3t")
-	want := "postgresql://app:s3cr3t@127.0.0.2:15433/velora?sslmode=disable"
+	want := "postgresql://app:s3cr3t@127.0.0.2:15433/appdb?sslmode=disable"
 	if got != want {
 		t.Fatalf("got %q want %q", got, want)
 	}
@@ -33,7 +35,7 @@ func TestConnStringEscapesPassword(t *testing.T) {
 
 func TestConnStringIAMNoPassword(t *testing.T) {
 	e := Env{Address: "127.0.0.2", Port: 15433}
-	p := Profile{User: "gustav.naslund@velora.se", DBName: "db"}
+	p := Profile{User: "jane.doe@example.com", DBName: "db"}
 	u, err := url.Parse(e.ConnString(p, ""))
 	if err != nil {
 		t.Fatal(err)
@@ -41,28 +43,28 @@ func TestConnStringIAMNoPassword(t *testing.T) {
 	if _, hasPw := u.User.Password(); hasPw {
 		t.Fatal("expected no password for IAM connection string")
 	}
-	if u.User.Username() != "gustav.naslund@velora.se" {
+	if u.User.Username() != "jane.doe@example.com" {
 		t.Fatalf("username round-trip: got %q", u.User.Username())
 	}
 }
 
 func TestInstanceNameAndDatabaseID(t *testing.T) {
-	e := Env{Project: "fluted-anthem-413815", Instance: "fluted-anthem-413815:europe-north2:velora-staging"}
-	if got := e.InstanceName(); got != "velora-staging" {
-		t.Fatalf("InstanceName: got %q want %q", got, "velora-staging")
+	e := Env{Project: "my-project-123456", Instance: "my-project-123456:europe-north2:app-staging"}
+	if got := e.InstanceName(); got != "app-staging" {
+		t.Fatalf("InstanceName: got %q want %q", got, "app-staging")
 	}
-	if got := e.DatabaseID(); got != "fluted-anthem-413815:velora-staging" {
-		t.Fatalf("DatabaseID: got %q want %q", got, "fluted-anthem-413815:velora-staging")
+	if got := e.DatabaseID(); got != "my-project-123456:app-staging" {
+		t.Fatalf("DatabaseID: got %q want %q", got, "my-project-123456:app-staging")
 	}
 }
 
 func TestInstanceNameColonless(t *testing.T) {
-	e := Env{Project: "p", Instance: "velora-staging"}
-	if got := e.InstanceName(); got != "velora-staging" {
-		t.Fatalf("InstanceName colonless: got %q want %q", got, "velora-staging")
+	e := Env{Project: "p", Instance: "app-staging"}
+	if got := e.InstanceName(); got != "app-staging" {
+		t.Fatalf("InstanceName colonless: got %q want %q", got, "app-staging")
 	}
-	if got := e.DatabaseID(); got != "p:velora-staging" {
-		t.Fatalf("DatabaseID colonless: got %q want %q", got, "p:velora-staging")
+	if got := e.DatabaseID(); got != "p:app-staging" {
+		t.Fatalf("DatabaseID colonless: got %q want %q", got, "p:app-staging")
 	}
 }
 
@@ -117,8 +119,8 @@ func TestMultipleProfilesPerEnvRoundTrip(t *testing.T) {
 	in := &Config{Envs: []Env{{
 		Name: "staging", Project: "p", Instance: "p:r:i", Address: "127.0.0.2", Port: 15433,
 		Profiles: []Profile{
-			{Name: "app", User: "app_user", DBName: "velora", SSLMode: "disable"},
-			{Name: "ro", User: "readonly", DBName: "velora", SSLMode: "disable"},
+			{Name: "app", User: "app_user", DBName: "appdb", SSLMode: "disable"},
+			{Name: "ro", User: "readonly", DBName: "appdb", SSLMode: "disable"},
 		},
 	}}}
 	if err := in.Save(); err != nil {
@@ -154,5 +156,71 @@ func TestLoadMissingFileReturnsEmpty(t *testing.T) {
 	}
 	if len(cfg.Envs) != 0 {
 		t.Fatalf("want empty config, got %+v", cfg)
+	}
+}
+
+func TestIdentitiesRoundTrip(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	in := &Config{
+		DefaultIdentity: "readonly",
+		Identities: []Identity{
+			{Name: "readonly", ServiceAccount: "cli-readonly@p.iam.gserviceaccount.com", ReadOnly: true, Description: "viewer only"},
+			{Name: "admin", ServiceAccount: "cli-admin@p.iam.gserviceaccount.com"},
+		},
+		Envs: []Env{
+			{Name: "staging", Project: "p", Instance: "p:r:i", Address: "127.0.0.2", Port: 15433},
+			{Name: "prod", Project: "q", Instance: "q:r:j", Address: "127.0.0.3", Port: 15434, Confirm: true, Identity: "admin"},
+		},
+	}
+	if err := in.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DefaultIdentity != "readonly" {
+		t.Errorf("default_identity = %q, want readonly", got.DefaultIdentity)
+	}
+	ro, ok := got.FindIdentity("readonly")
+	if !ok {
+		t.Fatal("readonly identity not found after round-trip")
+	}
+	if !ro.ReadOnly || ro.ServiceAccount != "cli-readonly@p.iam.gserviceaccount.com" {
+		t.Errorf("round-trip mismatch: %+v", ro)
+	}
+	if _, ok := got.FindIdentity("nope"); ok {
+		t.Error("FindIdentity returned an identity that was never declared")
+	}
+	prod, ok := got.Find("prod")
+	if !ok {
+		t.Fatal("prod env not found")
+	}
+	if prod.Identity != "admin" {
+		t.Errorf("env identity binding = %q, want admin", prod.Identity)
+	}
+}
+
+// A config written before impersonation existed must keep loading unchanged:
+// no identities means "run as yourself", which is the pre-existing behaviour.
+func TestConfigWithoutIdentitiesStillLoads(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	if err := os.MkdirAll(filepath.Join(dir, "gcp-tui"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := "[[env]]\nname = \"staging\"\nproject = \"p\"\ninstance = \"p:r:i\"\naddress = \"127.0.0.2\"\nport = 15433\n"
+	if err := os.WriteFile(filepath.Join(dir, "gcp-tui", "config.toml"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("a pre-impersonation config must still load: %v", err)
+	}
+	if len(got.Envs) != 1 || got.DefaultIdentity != "" || len(got.Identities) != 0 {
+		t.Fatalf("unexpected parse of a legacy config: %+v", got)
 	}
 }

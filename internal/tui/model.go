@@ -24,6 +24,7 @@ import (
 
 	"github.com/gpnaslund/gcp-tui/internal/config"
 	"github.com/gpnaslund/gcp-tui/internal/doctor"
+	"github.com/gpnaslund/gcp-tui/internal/identity"
 	"github.com/gpnaslund/gcp-tui/internal/proxy"
 	"github.com/gpnaslund/gcp-tui/internal/secret"
 )
@@ -39,6 +40,7 @@ const (
 	focusEnv focusZone = iota
 	focusProfiles
 	focusConfirm
+	focusIdentity
 )
 
 // tunnel is one tracked background proxy this cockpit started: the running cmd,
@@ -76,6 +78,13 @@ type Model struct {
 	confirmInput string
 	toast        string
 
+	// identityOverride is the session-level "act as" choice, taking precedence
+	// over the per-env binding and the config default. identity.Unset means no
+	// choice has been made, which is not the same as choosing to run as
+	// yourself (identity.ExplicitNone).
+	identityOverride string
+	identityIdx      int
+
 	panel panel
 }
 
@@ -96,8 +105,9 @@ type reloadMsg struct{}
 
 // New builds a cockpit over already-loaded config and doctor state.
 func New(cfg *config.Config, doc doctor.Result) Model {
-	m := Model{cfg: cfg, doc: doc, focus: focusEnv}
+	m := Model{cfg: cfg, doc: doc, focus: focusEnv, identityOverride: identity.Unset}
 	m.refreshLive()
+	m.armIdentity()
 	return m
 }
 
@@ -109,6 +119,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.w, m.h = msg.Width, msg.Height
 		w, h := m.panelViewportSize()
 		m.panel.vp.Width, m.panel.vp.Height = w, h
+		// Re-flow the retained content to the new width. Without this a resize
+		// only moves the window the viewport clips through, so text that ran off
+		// the right edge stays lost.
+		m.panel.rewrap(w)
+		if m.panelTunnelEnv != "" {
+			m.panel.vp.GotoBottom() // a tunnel panel follows the tail
+		}
 		return m, nil
 	case panelDataMsg:
 		m.panel.loading = false
@@ -117,7 +134,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.panel.title = msg.title
 		}
 		if msg.err == nil {
-			m.panel.vp.SetContent(msg.content)
+			w, _ := m.panelViewportSize()
+			m.panel.setContent(msg.content, w)
 			m.panel.vp.GotoTop()
 		}
 		return m, nil
@@ -178,6 +196,24 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			var cmd tea.Cmd
 			m.panel.vp, cmd = m.panel.vp.Update(msg)
 			return m, cmd
+		}
+		return m, nil
+	}
+
+	if m.focus == focusIdentity {
+		opts := m.identityOptions()
+		switch key {
+		case "esc", "a", "q":
+			m.focus = focusEnv
+		case "up", "k":
+			m.identityIdx = clamp(m.identityIdx-1, 0, len(opts)-1)
+		case "down", "j":
+			m.identityIdx = clamp(m.identityIdx+1, 0, len(opts)-1)
+		case "enter":
+			m.applyIdentityChoice()
+		case "ctrl+c":
+			m.killAllTunnels()
+			return m, tea.Quit
 		}
 		return m, nil
 	}
@@ -260,6 +296,8 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if e := m.selectedEnv(); e != nil {
 			return m, execSelf("profile", "add", e.Name)
 		}
+	case "a":
+		m.focus, m.identityIdx = focusIdentity, 0
 	case "i":
 		return m, execSelf("init")
 	case "s":
@@ -273,6 +311,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.panel.title = "logs: " + e.Name
 			w, h := m.panelViewportSize()
 			m.panel.vp = viewport.New(w, h)
+			m.armIdentity()
 			return m, fetchLogsCmd(*e)
 		}
 	case "D":
@@ -282,6 +321,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.panel.title = "databases: " + e.Name
 			w, h := m.panelViewportSize()
 			m.panel.vp = viewport.New(w, h)
+			m.armIdentity()
 			return m, fetchDatabasesCmd(*e)
 		}
 	case "U":
@@ -291,6 +331,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.panel.title = "users: " + e.Name
 			w, h := m.panelViewportSize()
 			m.panel.vp = viewport.New(w, h)
+			m.armIdentity()
 			return m, fetchUsersCmd(*e)
 		}
 	case "I":
@@ -300,7 +341,8 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.panel.title = "instance: " + e.Name
 			w, h := m.panelViewportSize()
 			m.panel.vp = viewport.New(w, h)
-			return m, fetchDescribeCmd(*e)
+			m.armIdentity()
+			return m, fetchDescribeCmd(*e, w)
 		}
 	case "B":
 		if e := m.selectedEnv(); e != nil {
@@ -309,6 +351,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.panel.title = "backups: " + e.Name
 			w, h := m.panelViewportSize()
 			m.panel.vp = viewport.New(w, h)
+			m.armIdentity()
 			return m, fetchBackupsCmd(*e)
 		}
 	case "x":
@@ -395,6 +438,10 @@ func (m Model) startBackgroundTunnel(e config.Env) (tea.Model, tea.Cmd) {
 		m.toast = "tunnel already live: " + e.Name
 		return m, nil
 	}
+	// The proxy authenticates in its own right, so it must be armed with the
+	// same identity as the gcloud calls — otherwise the tunnel would open under
+	// the operator's own credentials regardless of what the pill says.
+	m.armIdentity()
 	cmd, reader, err := proxy.StartBackground(e)
 	if err != nil {
 		m.toast = "tunnel failed: " + err.Error()
@@ -430,7 +477,7 @@ func (m *Model) openTunnelPanel(env string) {
 	m.panelTunnelEnv = env
 	w, h := m.panelViewportSize()
 	m.panel.vp = viewport.New(w, h)
-	m.panel.vp.SetContent(strings.Join(t.lines, "\n"))
+	m.panel.setContent(strings.Join(t.lines, "\n"), w)
 	m.panel.vp.GotoBottom()
 }
 
@@ -448,7 +495,8 @@ func (m Model) handleTunnelLog(msg tunnelLogMsg) (tea.Model, tea.Cmd) {
 			t.lines = t.lines[len(t.lines)-maxTunnelLines:]
 		}
 		if m.panel.open && m.panelTunnelEnv == msg.env {
-			m.panel.vp.SetContent(strings.Join(t.lines, "\n"))
+			w, _ := m.panelViewportSize()
+			m.panel.setContent(strings.Join(t.lines, "\n"), w)
 			m.panel.vp.GotoBottom()
 		}
 	}
@@ -604,6 +652,9 @@ func (m Model) View() string {
 	}
 
 	rightBody := m.renderInspector(rightTotal - 4)
+	if m.focus == focusIdentity {
+		rightBody = m.renderIdentityPicker(rightTotal - 4)
+	}
 	if m.panel.open {
 		rightBorder = m.focusColor()
 		rightBody = m.panel.renderPanel(rightTotal - 4)
@@ -632,7 +683,10 @@ func (m Model) renderHeader(width int) string {
 	right := lipgloss.NewStyle().Foreground(muted).Render(acct) + "  " +
 		statusPill("ADC", m.doc.HasADC && m.doc.ADCValid) + " " + statusPill("proxy", m.doc.ProxyInstalled)
 	rule := lipgloss.NewStyle().Foreground(line).Render(strings.Repeat("─", width))
-	return fitRow(title, right, width) + "\n" + rule
+	// The identity pill sits on the title row, the most-looked-at line on the
+	// screen: which credential the cockpit is acting with is the one thing that
+	// should never require going looking.
+	return fitRow(title+"  "+m.identityPill(), right, width) + "\n" + rule
 }
 
 func (m Model) renderEnvList(width int) string {
@@ -664,7 +718,7 @@ func (m Model) renderEnvList(width int) string {
 func (m Model) renderInspector(width int) string {
 	e := m.selectedEnv()
 	if e == nil {
-		return lipgloss.NewStyle().Foreground(muted).Render("No environments.\nPress i to discover, or run `gcp-tui init`.")
+		return wrapBlock(lipgloss.NewStyle().Foreground(muted).Render("No environments.\nPress i to discover, or run `gcp-tui init`."), width)
 	}
 	risk := riskColor(*e)
 
@@ -677,14 +731,17 @@ func (m Model) renderInspector(width int) string {
 		livePill = lipgloss.NewStyle().Foreground(risk).Bold(true).Render("◍ LIVE")
 	}
 	slotLine := fitRow("  "+label("slot")+"  "+slotVal, livePill, width)
-	instLine := "  " + label("inst") + "  " + lipgloss.NewStyle().Foreground(muted).Render(truncate(e.Instance, width-10))
+	instLine := kvLine(width, "inst", e.Instance)
 	auth := "password"
 	if e.IAMAuth {
 		auth = "IAM"
 	}
-	authLine := "  " + label("auth") + "  " + lipgloss.NewStyle().Foreground(ink).Render(fmt.Sprintf("%s · %d profile(s)", auth, len(e.Profiles)))
+	authLine := kvLine(width, "auth", fmt.Sprintf("%s · %d profile(s)", auth, len(e.Profiles)))
 
-	lines := []string{head, rule, "", slotLine, instLine, authLine, "", "  " + label("profiles")}
+	res := m.identityFor(e)
+	idLine := kvLine(width, "  as", res.Label()+" · "+res.Explain())
+
+	lines := []string{head, rule, "", slotLine, instLine, authLine, idLine, "", "  " + label("profiles")}
 	if len(e.Profiles) == 0 {
 		lines = append(lines, "    "+lipgloss.NewStyle().Foreground(muted).Render("none — press p to add"))
 	}
@@ -702,7 +759,7 @@ func (m Model) renderInspector(width int) string {
 		warn := lipgloss.NewStyle().Foreground(hot).Bold(true).Render("⚠ OPEN PRODUCTION TUNNEL")
 		prompt := lipgloss.NewStyle().Foreground(hot).Render(fmt.Sprintf("type %q to confirm: ", e.Name)) +
 			lipgloss.NewStyle().Foreground(ink).Render(m.confirmInput+"▌")
-		lines = append(lines, "", warn, prompt)
+		lines = append(lines, "", warn, wrapBlock(prompt, width))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -718,9 +775,11 @@ func (m Model) renderFooter(width int) string {
 		help = "↑↓ profile · c/⏎ copy conn · ← back · q quit"
 	case m.focus == focusConfirm:
 		help = "type the env name · ⏎ confirm · esc cancel"
+	case m.focus == focusIdentity:
+		help = "↑↓ choose identity · ⏎ act as · esc cancel"
 	default:
 		help = "↑↓ move · ⏎ tunnel · L logs · D dbs · U users · I info · B backups\n" +
-			lipgloss.NewStyle().Foreground(muted).Render("x stop · c copy · p profile · i discover · s pull · d doctor · q quit")
+			lipgloss.NewStyle().Foreground(muted).Render("a act as · x stop · c copy · p profile · i discover · s pull · d doctor · q quit")
 	}
 	toast := " "
 	if m.toast != "" {

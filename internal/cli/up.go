@@ -29,13 +29,16 @@ func upCmd() *cobra.Command {
 			if !ok {
 				return fmt.Errorf("no environment %q; run `gcp-tui list` or `gcp-tui init`", args[0])
 			}
+			if err := applyIdentity(cfg, env); err != nil {
+				return err
+			}
 			if _, err := doctor.Ensure(true); err != nil {
 				return err
 			}
 			if _, err := exec.LookPath("cloud-sql-proxy"); err != nil {
 				return fmt.Errorf("cloud-sql-proxy not found on PATH; install it first")
 			}
-			if err := authorizeWrite(*env); err != nil {
+			if err := authorizeTunnel(*env); err != nil {
 				return err
 			}
 			offerConnString(env)

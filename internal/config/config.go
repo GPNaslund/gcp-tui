@@ -23,8 +23,26 @@ type Env struct {
 	Port     int    `toml:"port"`     // reserved port, e.g. 15433
 	IAMAuth  bool   `toml:"iam_auth"` // pass --auto-iam-authn to the proxy
 	Confirm  bool   `toml:"confirm"`  // require typed confirmation before connecting
+	Identity string `toml:"identity"` // name of the Identity to impersonate here
 
 	Profiles []Profile `toml:"profile"`
+}
+
+// Identity is a service account this tool impersonates when it calls gcloud, so
+// the credential doing the work is a low-privilege one rather than the
+// operator's own (usually admin) account.
+//
+// This is the second wall in the safety model, and the only one GCP itself
+// enforces: Confirm and the write gate are our own checks and only bind code
+// paths we wrote, whereas an identity with viewer-only IAM cannot mutate
+// anything no matter what calls it. ReadOnly is the declaration that a given
+// service account is meant to be one of those — the gate refuses writes while
+// it is active so the operator gets a clear refusal rather than an opaque 403.
+type Identity struct {
+	Name           string `toml:"name"`            // short handle used in config and on the CLI
+	ServiceAccount string `toml:"service_account"` // full SA email to impersonate
+	ReadOnly       bool   `toml:"readonly"`        // refuse writes locally while active
+	Description    string `toml:"description"`
 }
 
 // Profile is a stored set of database connection details attached to an Env, so
@@ -35,12 +53,66 @@ type Profile struct {
 	User    string `toml:"user"`
 	DBName  string `toml:"dbname"`
 	SSLMode string `toml:"sslmode"` // "disable" for the proxy's plaintext loopback hop
+
+	// IAMAuth logs this profile in with the active Google identity instead of a
+	// password. It is per profile because one instance often needs both: IAM for
+	// everyday reads, a password user for the rare write.
+	IAMAuth bool `toml:"iam_auth,omitempty"`
+}
+
+// Script is a command declared once, with the database and variables it needs,
+// so `gcp-tui run <name>` is all there is to type.
+type Script struct {
+	Name    string            `toml:"name"`
+	Command []string          `toml:"command"`
+	Env     string            `toml:"env"`     // name of the Env to tunnel to
+	Profile string            `toml:"profile"` // optional when the env has exactly one
+	URLEnv  string            `toml:"url_env"` // variable that receives the connection string
+	Secrets []string          `toml:"secrets,omitempty"`
+	Vars    map[string]string `toml:"vars,omitempty"` // plain values, never secrets
 }
 
 // Config is the full declared set of environments. It is the single source of
 // truth; the discovery flow (init) only ever proposes entries into it.
 type Config struct {
-	Envs []Env `toml:"env"`
+	// DefaultIdentity names the Identity used for any environment that does not
+	// bind one of its own. Empty means "run as yourself" — the tool's behaviour
+	// before impersonation existed, and still the default for an untouched config.
+	DefaultIdentity string     `toml:"default_identity"`
+	Identities      []Identity `toml:"identity"`
+	Envs            []Env      `toml:"env"`
+	Scripts         []Script   `toml:"script,omitempty"`
+	Doctor          Doctor     `toml:"doctor"`
+}
+
+// Doctor holds the posture audit's own settings.
+type Doctor struct {
+	// Ignore lists check IDs to suppress. Several audit findings are judgement
+	// calls rather than defects — whether an environment should default to a
+	// write identity is the operator's call, not the tool's. A warning that
+	// cannot be dismissed is a warning you learn to scroll past, which costs the
+	// findings that do matter.
+	Ignore []string `toml:"ignore"`
+}
+
+// Ignored reports whether a check ID has been suppressed.
+func (d Doctor) Ignored(id string) bool {
+	for _, i := range d.Ignore {
+		if i == id {
+			return true
+		}
+	}
+	return false
+}
+
+// FindIdentity returns the identity with the given name.
+func (c *Config) FindIdentity(name string) (*Identity, bool) {
+	for i := range c.Identities {
+		if c.Identities[i].Name == name {
+			return &c.Identities[i], true
+		}
+	}
+	return nil, false
 }
 
 const (
@@ -114,6 +186,23 @@ func (c *Config) Find(name string) (*Env, bool) {
 		}
 	}
 	return nil, false
+}
+
+// FindScript returns the declared script with the given name.
+func (c *Config) FindScript(name string) (*Script, bool) {
+	for i := range c.Scripts {
+		if c.Scripts[i].Name == name {
+			return &c.Scripts[i], true
+		}
+	}
+	return nil, false
+}
+
+// ForProfile returns the environment as this profile connects to it: IAM login
+// is on when either of them asks for it.
+func (e Env) ForProfile(p Profile) Env {
+	e.IAMAuth = e.IAMAuth || p.IAMAuth
+	return e
 }
 
 // NextSlot returns the next reserved (address, port) not already claimed by an

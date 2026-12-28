@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -31,6 +32,43 @@ func SlotBusy(e config.Env) bool {
 	}
 	_ = conn.Close()
 	return true
+}
+
+// FreeSlot returns e bound to a port that is free right now: its reserved port
+// when possible, otherwise another one on the same address, so the address still
+// names the environment. Ports reserved by any of envs are never borrowed.
+func FreeSlot(e config.Env, envs []config.Env) (config.Env, error) {
+	ln, err := net.Listen("tcp", net.JoinHostPort(e.Address, strconv.Itoa(e.Port)))
+	if err == nil {
+		return e, ln.Close()
+	}
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		return e, fmt.Errorf("cannot bind %s:%d: %w", e.Address, e.Port, err)
+	}
+	for range 20 {
+		ln, err := net.Listen("tcp", net.JoinHostPort(e.Address, "0"))
+		if err != nil {
+			return e, err
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		if err := ln.Close(); err != nil {
+			return e, err
+		}
+		if !reserved(e.Address, port, envs) {
+			e.Port = port
+			return e, nil
+		}
+	}
+	return e, fmt.Errorf("no free port on %s", e.Address)
+}
+
+func reserved(address string, port int, envs []config.Env) bool {
+	for _, o := range envs {
+		if o.Address == address && o.Port == port {
+			return true
+		}
+	}
+	return false
 }
 
 // ListenerPIDs returns the PIDs of processes listening on the env's reserved
@@ -86,10 +124,20 @@ func banner(e config.Env) string {
 // Command builds the cloud-sql-proxy invocation for an environment, wired to the
 // current terminal. Callers run it directly (Start) or hand it to the TUI via
 // tea.ExecProcess.
+//
+// When an identity is active the proxy is impersonated too, not just the gcloud
+// calls: the proxy authenticates with ADC in its own right, so without this the
+// tunnel would still be opened by the operator's own credentials — and for an
+// iam_auth environment the database session itself would be the wrong identity.
 func Command(e config.Env) *exec.Cmd {
 	args := []string{"--address", e.Address, "--port", strconv.Itoa(e.Port)}
 	if e.IAMAuth {
 		args = append(args, "--auto-iam-authn")
+	}
+	// NoImpersonation is gcloud's marker for "override the ambient setting". The
+	// proxy has no ambient setting, so leaving the flag out already means "as you".
+	if run.Impersonate != "" && run.Impersonate != run.NoImpersonation {
+		args = append(args, "--impersonate-service-account", run.Impersonate)
 	}
 	args = append(args, e.Instance)
 	cmd := exec.Command("cloud-sql-proxy", args...)
